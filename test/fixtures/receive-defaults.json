@@ -1,0 +1,2235 @@
+{
+  "name": "Receive side withdrawal defaults for ERC-5564 stealth payments",
+  "version": "1.4.0",
+  "date": "2026-10-31",
+  "scope": "Checks a wallet runs before it moves funds out of a stealth address. They protect the one thing stealth addresses hide: that the receiving address belongs to you. Sender, amount and time stay public.",
+  "source": "ephemeral client 0.2.11-beta, src/lib/guards.ts",
+  "method": "https://ephemeral.money/docs/research/method",
+  "measured": "38.92% of 25,057 withdrawn stealth addresses on Ethereum mainnet link back to their owner, mostly through withdrawal habits.",
+  "levels": {
+    "block": "The wallet refuses the withdrawal. No override in the default policy.",
+    "warn": "The wallet asks for an explicit confirmation.",
+    "fixed": "Not a check on the destination: the wallet always behaves this way.",
+    "ok": "The check passed."
+  },
+  "defaultPolicy": {
+    "H2": "block"
+  },
+  "integratorOptions": {},
+  "failSafe": [
+    "Destinations nothing comes back from (the zero address, the 0x...dEaD burn address, the precompiles 0x...01 to 0x...11, the ERC-5564 Announcer and the ERC-6538 Registry, and for a token withdrawal the token contract itself) are blocked before any other check, in any letter case.",
+    "H1 blocks every destination while the key wallet is unknown.",
+    "H2 has no setting: every known payer is blocked as a destination, like H1.",
+    "H2 blocks every destination while the payer has not been read, or when no payer address was passed in, under any policy.",
+    "Payers come from the chain: the sender of each transaction that sent ETH to the payment address, the sender of each Transfer log to it and of the transaction that carried it, plus the caller and sender of every announcement for it. Until every one of them is read, the payer counts as not read.",
+    "The asset and the amount come from the chain, never from announcement metadata alone. A payment whose asset could not be read counts as a token payment for H5.",
+    "For a token payment, holding ETH for gas is not enough: H5 blocks when that ETH came from the key wallet, a registrant, another payment address of the user or a destination their payments went to, warns when it came from the payer of another of their payments, and warns while its source has not been read.",
+    "H3 warns while past withdrawals could not be read completely.",
+    "A token is withdrawn only after contract code at its address is confirmed; without a standard Transfer log the wallet warns and H3 is never ok."
+  ],
+  "rules": [
+    {
+      "id": "H1",
+      "level": "block",
+      "title": "Your key wallet",
+      "text": "The wallet that signs your keys (and registers them) is never a destination.",
+      "inputs": [
+        "walletAddress",
+        "registrants"
+      ],
+      "evidence": "9,709 withdrawals went straight to the wallet that registered the keys."
+    },
+    {
+      "id": "H2",
+      "level": "block",
+      "title": "The payer",
+      "text": "The address that paid you is never a destination, read from the payment on chain and not only from the announcement. Withdraw stays locked until the payer is known.",
+      "inputs": [
+        "payer",
+        "payers",
+        "payerKnown"
+      ],
+      "evidence": null
+    },
+    {
+      "id": "H3",
+      "level": "warn",
+      "title": "Collecting",
+      "text": "Another of your payment addresses, or a destination you already used, needs your confirmation.",
+      "inputs": [
+        "ownStealthAddresses",
+        "usedDestinations",
+        "historyComplete",
+        "token"
+      ],
+      "evidence": "45.77% of single withdrawals end in one of 3,793 collector clusters."
+    },
+    {
+      "id": "H4",
+      "level": "fixed",
+      "title": "Fee",
+      "text": "Always the network standard fee, never a custom one that fingerprints you.",
+      "inputs": [],
+      "evidence": null
+    },
+    {
+      "id": "H5",
+      "level": "block",
+      "title": "Gas",
+      "text": "A token payment with no ETH for gas is not topped up from a wallet linked to you, and one whose ETH for gas came from a wallet linked to you is not withdrawn. A payment whose asset cannot be read from the chain counts as a token payment.",
+      "inputs": [
+        "isToken",
+        "assetUnknown",
+        "hasGas",
+        "gasFrom",
+        "otherPayers"
+      ],
+      "evidence": null
+    },
+    {
+      "id": "time",
+      "level": "warn",
+      "title": "Timing",
+      "text": "Received less than an hour ago: waiting makes the payment and the withdrawal harder to pair.",
+      "inputs": [
+        "receivedAt",
+        "now"
+      ],
+      "evidence": null
+    }
+  ],
+  "vectors": [
+    {
+      "name": "clean",
+      "note": "Fresh destination, payer known, history complete, received 2 hours ago.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": false,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h1-key-wallet",
+      "note": "Destination is the wallet that signed the stealth keys.",
+      "policy": null,
+      "input": {
+        "destination": "0x2222222222222222222222222222222222222222",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "block"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h1-key-wallet-lowercase",
+      "note": "Same wallet, pasted in lowercase: still blocked.",
+      "policy": null,
+      "input": {
+        "destination": "0x2222222222222222222222222222222222222222",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "block"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h1-registrant",
+      "note": "Destination published this meta address in the ERC-6538 registry.",
+      "policy": null,
+      "input": {
+        "destination": "0x8888888888888888888888888888888888888888",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [
+          "0x8888888888888888888888888888888888888888"
+        ],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "block"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h1-key-wallet-unknown",
+      "note": "The key wallet is not known, so no destination can be checked against it: fail safe.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "block"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-payer",
+      "note": "Destination is the transaction sender that paid.",
+      "policy": null,
+      "input": {
+        "destination": "0x3333333333333333333333333333333333333333",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-announcement-caller",
+      "note": "Destination is the contract or wallet that called the Announcer.",
+      "policy": null,
+      "input": {
+        "destination": "0x7777777777777777777777777777777777777777",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-funder-relayed",
+      "note": "A relayer called the Announcer, another address funded the payment. Payers are read from the payment on chain (the sender of each transaction or Transfer log that funded the address), not only from the announcement.",
+      "policy": null,
+      "input": {
+        "destination": "0x9999999999999999999999999999999999999999",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payers": [
+          "0x7777777777777777777777777777777777777777",
+          "0x9999999999999999999999999999999999999999"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-payer-unknown",
+      "note": "The payer has not been read yet: fail safe, withdraw stays locked.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payers": [],
+        "payerKnown": false,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-payer-known-no-address",
+      "note": "Marked as read, but no payer address was passed in: nothing to compare against, so fail safe, withdraw stays locked.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payers": [],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-payer-unknown-integrator-warn",
+      "note": "An integrator that relaxed H2 to a warning still blocks while the payer is unknown.",
+      "policy": {
+        "H2": "warn"
+      },
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payers": [],
+        "payerKnown": false,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-integrator-warn",
+      "note": "Since 1.4.0 H2 has no setting, like H1: a policy that asks for a warning is ignored and the payer stays blocked.",
+      "policy": {
+        "H2": "warn"
+      },
+      "input": {
+        "destination": "0x3333333333333333333333333333333333333333",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h2-any-known-payer",
+      "note": "Every known payer blocks, not only the first one: here the destination is the second funder read from the chain.",
+      "policy": null,
+      "input": {
+        "destination": "0x9999999999999999999999999999999999999999",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777",
+          "0x9999999999999999999999999999999999999999"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "block"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h3-own-stealth",
+      "note": "Destination is another payment address of the same user.",
+      "policy": null,
+      "input": {
+        "destination": "0x4444444444444444444444444444444444444444",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "warn"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H3"
+        ]
+      }
+    },
+    {
+      "name": "h3-reused-destination",
+      "note": "Another payment was already withdrawn to this destination.",
+      "policy": null,
+      "input": {
+        "destination": "0x5555555555555555555555555555555555555555",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "warn"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H3"
+        ]
+      }
+    },
+    {
+      "name": "h3-history-incomplete",
+      "note": "Past withdrawals could not be read, so the destination cannot be confirmed as unused.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": false,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "warn"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H3"
+        ]
+      }
+    },
+    {
+      "name": "h5-token-no-gas",
+      "note": "Token payment with no ETH for gas: never top it up from a linked wallet.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": false,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        }
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-token-with-gas",
+      "note": "Token payment that carries its own gas: the ETH on it was read from the chain and came from the payer, not from a wallet linked to the user.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "gasFrom": [
+          "0x3333333333333333333333333333333333333333"
+        ],
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": false,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-gas-from-key-wallet",
+      "note": "Token payment whose ETH for gas came from the key wallet: holding ETH is not enough, the gas source links the payment to its owner.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "gasFrom": [
+          "0x2222222222222222222222222222222222222222"
+        ],
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-gas-from-own-payment",
+      "note": "Token payment whose ETH for gas came from another payment address of the same user.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "gasFrom": [
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-gas-from-used-destination",
+      "note": "Token payment whose ETH for gas came from an address another payment was withdrawn to.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "gasFrom": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-gas-from-other-payer",
+      "note": "Token payment whose ETH for gas came from the payer of another payment of the same user: it may tie the two payments together, so the wallet warns.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "gasFrom": [
+          "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "otherPayers": [
+          "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        ],
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "warn"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H5"
+        ]
+      }
+    },
+    {
+      "name": "h5-gas-source-unknown",
+      "note": "Token payment with ETH for gas, but where that ETH came from was not read: the wallet warns.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "warn"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H5"
+        ]
+      }
+    },
+    {
+      "name": "h5-asset-unknown-gas-from-key-wallet",
+      "note": "Asset not fully read, and the ETH on the address came from the key wallet: blocked like a token payment.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000,
+        "assetUnknown": true,
+        "gasFrom": [
+          "0x2222222222222222222222222222222222222222"
+        ]
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-asset-unknown-no-gas",
+      "note": "What the payment address received could not be read from the chain (announcement metadata is often too short to name it): it counts as a token payment, so with no ETH for gas it is never topped up.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": false,
+        "now": 1792000000000,
+        "assetUnknown": true
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "h5-asset-unknown-with-gas",
+      "note": "Asset not fully read, ETH for gas present: the wallet warns that it may also hold a token.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000,
+        "assetUnknown": true
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "warn"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H5"
+        ]
+      }
+    },
+    {
+      "name": "token-no-code",
+      "note": "The token address from the announcement has no contract code: the token is never withdrawn.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": false,
+          "standardTransfer": false
+        }
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "warn"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "warn"
+          },
+          {
+            "id": "token",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": [
+          "H3",
+          "H5"
+        ]
+      }
+    },
+    {
+      "name": "token-not-confirmed",
+      "note": "The token contract has not been read: fail safe, withdraw stays locked.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "warn"
+          },
+          {
+            "id": "token",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": [
+          "H5"
+        ]
+      }
+    },
+    {
+      "name": "token-non-standard",
+      "note": "The token arrived without a standard Transfer log: its moves may not show in public history, so the wallet warns and H3 is never ok.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": false
+        }
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "warn"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "warn"
+          },
+          {
+            "id": "token",
+            "level": "warn"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "H3",
+          "H5",
+          "token"
+        ]
+      }
+    },
+    {
+      "name": "timing-under-an-hour",
+      "note": "Received 10 minutes ago: advice to wait.",
+      "policy": null,
+      "input": {
+        "destination": "0x6666666666666666666666666666666666666666",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791999400000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "ok"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          },
+          {
+            "id": "time",
+            "level": "warn"
+          }
+        ],
+        "blocked": false,
+        "warnings": [
+          "time"
+        ]
+      }
+    },
+    {
+      "name": "zero-address",
+      "note": "Funds sent to the zero address are lost.",
+      "policy": null,
+      "input": {
+        "destination": "0x0000000000000000000000000000000000000000",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "burn-address",
+      "note": "Funds sent to the 0x...dEaD burn address are lost.",
+      "policy": null,
+      "input": {
+        "destination": "0x000000000000000000000000000000000000dEaD",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "erc5564-announcer",
+      "note": "The ERC-5564 Announcer contract: nothing sent there comes back.",
+      "policy": null,
+      "input": {
+        "destination": "0x55649E01B5Df198D18D95b5cc5051630cfD45564",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "erc5564-announcer-uppercase",
+      "note": "The same contract pasted in capitals: still blocked, in any letter case.",
+      "policy": null,
+      "input": {
+        "destination": "0x55649E01B5DF198D18D95B5CC5051630CFD45564",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "erc6538-registry",
+      "note": "The ERC-6538 Registry contract: nothing sent there comes back.",
+      "policy": null,
+      "input": {
+        "destination": "0x6538E6bf4B0eBd30A8Ea093027Ac2422ce5d6538",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "precompile-01",
+      "note": "The precompile at 0x...01 (ecrecover): nothing sent there comes back.",
+      "policy": null,
+      "input": {
+        "destination": "0x0000000000000000000000000000000000000001",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "precompile-11",
+      "note": "The precompile at 0x...11, the last one blocked: nothing sent there comes back.",
+      "policy": null,
+      "input": {
+        "destination": "0x0000000000000000000000000000000000000011",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "token-contract",
+      "note": "A token withdrawal to the token contract itself: the tokens are stuck there for good.",
+      "policy": null,
+      "input": {
+        "destination": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": true,
+        "hasGas": true,
+        "now": 1792000000000,
+        "token": {
+          "hasCode": true,
+          "standardTransfer": true
+        },
+        "gasFrom": [
+          "0x3333333333333333333333333333333333333333"
+        ],
+        "tokenAddress": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "burn",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    },
+    {
+      "name": "self",
+      "note": "Destination is the payment address itself.",
+      "policy": null,
+      "input": {
+        "destination": "0x1111111111111111111111111111111111111111",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "self",
+            "level": "block"
+          },
+          {
+            "id": "H1",
+            "level": "ok"
+          },
+          {
+            "id": "H2",
+            "level": "ok"
+          },
+          {
+            "id": "H3",
+            "level": "warn"
+          },
+          {
+            "id": "H4",
+            "level": "ok"
+          },
+          {
+            "id": "H5",
+            "level": "ok"
+          }
+        ],
+        "blocked": true,
+        "warnings": [
+          "H3"
+        ]
+      }
+    },
+    {
+      "name": "invalid-address",
+      "note": "Not an Ethereum address.",
+      "policy": null,
+      "input": {
+        "destination": "not an address",
+        "stealthAddress": "0x1111111111111111111111111111111111111111",
+        "walletAddress": "0x2222222222222222222222222222222222222222",
+        "registrants": [],
+        "payer": "0x3333333333333333333333333333333333333333",
+        "payers": [
+          "0x7777777777777777777777777777777777777777"
+        ],
+        "payerKnown": true,
+        "ownStealthAddresses": [
+          "0x1111111111111111111111111111111111111111",
+          "0x4444444444444444444444444444444444444444"
+        ],
+        "usedDestinations": [
+          "0x5555555555555555555555555555555555555555"
+        ],
+        "historyComplete": true,
+        "receivedAt": 1791992800000,
+        "isToken": false,
+        "hasGas": true,
+        "now": 1792000000000
+      },
+      "expect": {
+        "checks": [
+          {
+            "id": "addr",
+            "level": "block"
+          }
+        ],
+        "blocked": true,
+        "warnings": []
+      }
+    }
+  ]
+}
