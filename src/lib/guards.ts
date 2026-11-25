@@ -25,7 +25,12 @@ export const POLICY: { id: string; level: 'block' | 'warn' | 'fixed'; title: str
     title: 'The payer',
     text: 'The address that paid you is never a destination, read from the payment on chain and not only from the announcement. Withdraw stays locked until the payer is known.',
   },
-  { id: 'H3', level: 'warn', title: 'Collecting', text: 'Another of your payment addresses, or a destination you already used, needs your confirmation.' },
+  {
+    id: 'H3',
+    level: 'warn',
+    title: 'Collecting',
+    text: 'Another of your payment addresses, or a destination another payment of yours already used, needs your confirmation. It covers every network you scanned in this tab.',
+  },
   { id: 'H4', level: 'fixed', title: 'Fee', text: 'Always the network standard fee, never a custom one that fingerprints you.' },
   {
     id: 'H5',
@@ -54,6 +59,8 @@ export type GuardInput = {
   /**
    * Per address, lowercase key (0.2.18): true when the address has a stealth meta-address in the ERC-6538 registry,
    * false when the registry was read and it has none, missing when not read. Read for the destination and the gas senders.
+   * null = the read failed: since 0.2.20 (bug bounty 25 Nov) that blocks H1 for the destination and H5 for a gas sender
+   * even when the registrant list was read, the same as a registrant list that could not be read.
    */
   registered?: Record<string, boolean | null | undefined>;
   /** Who sent the payment. Kept for older callers; merged into `payers`. */
@@ -65,6 +72,12 @@ export type GuardInput = {
    * the Announcer, so its caller need not be the address that funded the payment.
    */
   payers?: Hex[];
+  /**
+   * Of the addresses in `payers`, the ones known only as the caller or the sender of an announcement for this payment:
+   * they moved nothing to it (0.2.20, bug bounty 17 Nov). They still block, with a text that says they announced it, not
+   * that they paid. Left out = every payer counts as one that paid.
+   */
+  announcers?: Hex[];
   /**
    * Required. True only once every payer has been read from the chain (every source of what the address received
    * found, and its sender read). False (or missing at runtime) = unknown, and H2 blocks (fail safe). True with no valid
@@ -107,6 +120,12 @@ export type GuardInput = {
    * another payment of yours it warns. Missing or null = not read, and H5 warns.
    */
   gasFrom?: Hex[] | null;
+  /**
+   * The ETH senders left out of `gasFrom` because they sent a token to the payment address in the same transaction
+   * (funding.ts bundledGasSenders). Since 0.2.20 (bug bounty 25 Nov) they are still compared with every wallet linked to
+   * you: a key wallet or registrant that sent the token and its gas in one transaction blocks like one that sent them apart.
+   */
+  gasBundled?: Hex[] | null;
   /** Every payer of your other payments (their funding payers). Gas from one of them links the two payments (0.2.10). */
   otherPayers?: Hex[];
   /** For a token withdrawal: the token contract. Sending the token to its own contract is blocked like a burn (0.2.10). */
@@ -133,9 +152,27 @@ const UNSPENDABLE = new Map([
   // calls come from and EIP-7708 logs ETH moves under: nobody holds a key for either
   ['0x0000000000000000000000000000000000000100', 'the P256VERIFY precompile 0x…0100'],
   ['0xfffffffffffffffffffffffffffffffffffffffe', 'the system address 0xff…fe'],
+  // 0.2.20 (bug bounty 22 Nov): the EIP-4788 beacon roots contract and the EIP-2935 block hash history contract. Both
+  // only store values the system address writes; neither can send anything out. ETH sent where they have code reverts,
+  // ETH sent where they have none and any token sent to them stays there for good.
+  ['0x000f3df6d732807ef1319fb7b8bb8522d0beac02', 'the EIP-4788 beacon roots contract'],
+  ['0x0000f90827f1c53a10cb7a02335b175320002935', 'the EIP-2935 block hash history contract'],
 ]);
-/** True for a destination nothing ever comes back from (the list above), in any letter case. */
-export const isUnspendable = (a: unknown) => typeof a === 'string' && UNSPENDABLE.has(a.trim().toLowerCase());
+/**
+ * Why a destination is one nothing ever comes back from, or undefined. The list above, and since 0.2.20 (bug bounty
+ * 22 Nov) the L2 alias of any address on it: OP-stack chains and Arbitrum credit a deposit an L1 contract starts to the
+ * L1 address plus 0x1111…1111, so the alias of the zero address (0x1111…1111) or of a precompile can only be reached
+ * from an L1 address nobody controls. On other chains the alias is still an address nobody holds a key for.
+ */
+function unspendableName(a: string): string | undefined {
+  const k = a.trim().toLowerCase();
+  const plain = UNSPENDABLE.get(k);
+  if (plain || !/^0x[0-9a-f]{40}$/.test(k)) return plain;
+  const of = UNSPENDABLE.get(l1Of(k));
+  return of ? `the L2 alias of ${of}` : undefined;
+}
+/** True for a destination nothing ever comes back from (the list above, or its L2 alias), in any letter case. */
+export const isUnspendable = (a: unknown) => typeof a === 'string' && unspendableName(a) !== undefined;
 
 export const H5_OWN_GAS = 'H5: pays its own gas.';
 export const H2_VIA_CONTRACT =
@@ -144,6 +181,16 @@ export const H1_REGISTRY_UNREAD =
   'H1: the registry could not be read, so H1 cannot be checked. Withdraw stays locked until it can be read.';
 export const H5_REGISTRY_UNREAD =
   'H5: the registry could not be read for where the ETH for gas on this payment came from, so H5 cannot be checked. Withdraw stays locked until it can be read.';
+/**
+ * A destination with a meta-address of its own in the ERC-6538 registry (0.2.20, bug bounty 17 Nov): registering is
+ * public and open to anyone, so this states no link. It stays a block: the client cannot tell a stranger's registered
+ * wallet from another wallet of yours, and withdrawing to your own would tie the payment to you.
+ */
+export const H1_REGISTERED =
+  'H1: this address has a stealth meta-address of its own in the ERC-6538 registry. This app cannot tell whose wallet it is, and if it is another wallet of yours, withdrawing here links the payment to you. Use an address with no registry entry.';
+/** H2 for an address that only announced this payment (0.2.20, bug bounty 17 Nov): it is tied to it in public, but it did not pay. */
+export const H2_ANNOUNCER =
+  'H2: this address announced this payment (it called the ERC-5564 Announcer for it, or sent that transaction), so it is publicly tied to it. Sending the payment there links both ends.';
 
 
 // OP-stack deposits (Base, OP Mainnet): a deposit a contract starts on L1 arrives on L2 (transaction type 0x7e) from the
@@ -167,7 +214,7 @@ export function withdrawChecks(g: GuardInput, policy: Policy = DEFAULT_POLICY): 
   const out: Check[] = [];
   const dest = typeof g.destination === 'string' ? g.destination.trim() : '';
   // before any other check and in any letter case (an all-caps spelling would fail the strict checksum test below)
-  const unspendable = UNSPENDABLE.get(dest.toLowerCase());
+  const unspendable = unspendableName(dest);
   if (unspendable) return [{ id: 'burn', level: 'block', text: `That is ${unspendable}. Funds sent there are lost for good.` }];
   // a token sent to its own contract is stuck there for good (0.2.10)
   if (g.isToken && same(dest, g.tokenAddress))
@@ -207,23 +254,28 @@ export function withdrawChecks(g: GuardInput, policy: Policy = DEFAULT_POLICY): 
       level: 'block',
       text: 'H1: this wallet published your meta-address in the registry. Withdrawing here links the payment to you directly.',
     });
-  else if (registeredOf(dest) === true)
-    out.push({
-      id: 'H1',
-      level: 'block',
-      text: 'H1: this address has a stealth meta-address registered in the ERC-6538 registry. It may be the wallet that published yours, so withdrawing here could link the payment to you.',
-    });
+  else if (registeredOf(dest) === true) out.push({ id: 'H1', level: 'block', text: H1_REGISTERED });
   else if (!g.walletAddress || !isAddress(g.walletAddress, { strict: false }))
     out.push({ id: 'H1', level: 'block', text: 'H1: your key wallet is not known, so this destination cannot be checked. Reconnect your wallet.' });
-  else if (g.registrants === null && registeredOf(dest) !== false) out.push({ id: 'H1', level: 'block', text: H1_REGISTRY_UNREAD });
+  // the registrant list could not be read and the destination was not proved unregistered, or (0.2.20, bug bounty 25 Nov)
+  // the registry read for the destination itself failed: either way the registry is unknown for it, and H1 blocks
+  else if ((g.registrants === null && registeredOf(dest) !== false) || registeredOf(dest) === null)
+    out.push({ id: 'H1', level: 'block', text: H1_REGISTRY_UNREAD });
   else out.push({ id: 'H1', level: 'ok', text: 'H1: not your key wallet.' });
 
   // H2 round trip: the payer. Any known payer (payer or payers) blocks, with no setting, like H1 (0.2.10; before, an
   // integrator could relax a match to a warning). While the payer is unknown nothing can be ruled out: that blocks too.
   void policy;
   const payers = [g.payer, ...(Array.isArray(g.payers) ? g.payers : [])].filter((x): x is Hex => typeof x === 'string' && !!x);
-  if (linked(payers, dest))
-    out.push({ id: 'H2', level: 'block', text: 'H2: this address paid you. Sending the payment back links both ends.' });
+  // an address that only announced this payment blocks too, but is not said to have paid (0.2.20, bug bounty 17 Nov)
+  const announcers = Array.isArray(g.announcers) ? g.announcers.filter((x): x is Hex => typeof x === 'string' && !!x) : [];
+  const funders = payers.filter((p) => !announcers.some((a) => same(a, p)));
+  if (linked(payers, dest) || linked(announcers, dest))
+    out.push({
+      id: 'H2',
+      level: 'block',
+      text: !linked(funders, dest) && linked(announcers, dest) ? H2_ANNOUNCER : 'H2: this address paid you. Sending the payment back links both ends.',
+    });
   else if (g.payerKnown !== true)
     out.push({
       id: 'H2',
@@ -283,6 +335,10 @@ export function withdrawChecks(g: GuardInput, policy: Policy = DEFAULT_POLICY): 
   const tokenLike = g.isToken || unknownAsset;
   const gasRaw = Array.isArray(g.gasFrom) ? g.gasFrom.filter((x): x is Hex => typeof x === 'string') : null;
   const gasFrom = gasRaw ? (withL1(gasRaw) as Hex[]) : null;
+  // ETH that came with a token from the same sender in one transaction (0.2.20, bug bounty 25 Nov): part of that
+  // payment, so it is not held against the payer, but a sender linked to you still ties the payment to you
+  const bundled = Array.isArray(g.gasBundled) ? g.gasBundled.filter((x): x is Hex => typeof x === 'string') : [];
+  const gasAll = gasRaw || bundled.length ? withL1([...(gasRaw ?? []), ...bundled]) : null;
   const ownOther = g.ownStealthAddresses.filter((a) => !same(a, g.stealthAddress));
   const mine: [string | undefined, string][] = [
     [g.walletAddress, 'your key wallet'],
@@ -294,12 +350,14 @@ export function withdrawChecks(g: GuardInput, policy: Policy = DEFAULT_POLICY): 
     ...g.usedDestinations.map((a): [string, string] => [a, 'an address your payments were withdrawn to']),
   ];
   // both sides in both forms: gasFrom is de-aliased above, each linked address is de-aliased here (bug bounty 8 Nov)
-  const linkedBy = gasFrom
-    ? (mine.find(([a]) => linked(gasFrom, a))?.[1] ??
-      (gasRaw!.some((a) => registeredOf(a) === true) ? 'a wallet with a stealth meta-address in the registry' : undefined))
+  const linkedBy = gasAll
+    ? (mine.find(([a]) => linked(gasAll, a))?.[1] ??
+      ((gasRaw ?? []).some((a) => registeredOf(a) === true) ? 'a wallet with a stealth meta-address in the registry' : undefined))
     : undefined;
-  // the registry could not be read: a gas sender not proved unregistered may be a registrant (0.2.18)
-  const gasUnchecked = g.registrants === null && !!gasRaw && gasRaw.some((a) => registeredOf(a) !== false);
+  // the registry could not be read: a gas sender not proved unregistered may be a registrant (0.2.18). Since 0.2.20 (bug
+  // bounty 25 Nov) a failed registry read for one gas sender blocks too, even when the registrant list was read.
+  const gasUnchecked =
+    !!gasRaw && (g.registrants === null ? gasRaw.some((a) => registeredOf(a) !== false) : gasRaw.some((a) => registeredOf(a) === null));
   // the payer of another payment of yours: links the two payments, unless it also paid this one (then it already does)
   const sharedPayer = gasFrom
     ? (g.otherPayers ?? []).some((p) => typeof p === 'string' && linked(gasFrom, p) && !linked(payers, p))
@@ -427,14 +485,18 @@ export function recheck(shown: Check[], fresh: Check[]): string | null {
  * result into `usedDestinations`, so H3 still knows a collector after a reload or on another device. Transfers from
  * addresses that are not yours are ignored; transfers between your own addresses are left out (H3 already flags
  * those as merges). Unique and lowercased.
+ * `except` (0.2.20, bug bounty 17 Nov): the payment being withdrawn. What it sent itself is left out: going to the same
+ * place again (a retry after a failed transaction, the next token, the ETH left over) adds no new link, so H3 does not
+ * warn for it. What another payment of yours sent there still counts, even a transaction that failed: it stays public.
  */
-export function destinationsFromHistory(own: Hex[], history: { from: string; to: string }[]): Hex[] {
+export function destinationsFromHistory(own: Hex[], history: { from: string; to: string }[], except?: string): Hex[] {
   const mine = new Set(own.map((a) => a.toLowerCase()));
+  const skip = typeof except === 'string' ? except.toLowerCase() : null;
   const out = new Set<string>();
   for (const t of history) {
     const from = typeof t?.from === 'string' ? t.from.toLowerCase() : '';
     const to = typeof t?.to === 'string' ? t.to.toLowerCase() : '';
-    if (!/^0x[0-9a-f]{40}$/.test(to) || !mine.has(from) || mine.has(to)) continue;
+    if (!/^0x[0-9a-f]{40}$/.test(to) || !mine.has(from) || mine.has(to) || from === skip) continue;
     out.add(to);
   }
   return [...out] as Hex[];

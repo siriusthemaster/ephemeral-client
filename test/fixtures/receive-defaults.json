@@ -55,7 +55,7 @@
       "id": "H3",
       "level": "warn",
       "title": "Collecting",
-      "text": "Another of your payment addresses, or a destination you already used, needs your confirmation.",
+      "text": "Another of your payment addresses, or a destination another payment of yours already used, needs your confirmation. It covers every network you scanned in this tab.",
       "inputs": [
         "ownStealthAddresses",
         "usedDestinations",
