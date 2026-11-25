@@ -92,7 +92,8 @@ test('payments newer than Blockscout\'s index are found over RPC, overlap is not
   assert.equal(found.length, 3);
   assert.equal(last.checked, 5, 'each announcement checked once');
   assert.equal(last.indexLag, 4_000);
-  assert.ok(rpcCalls.every(([from]) => from >= bsHead - 64n), 'RPC only covers the unindexed gap');
+  // 0.2.20: the node covers what lies above the newest announcement Blockscout lists (here 20 blocks below its head)
+  assert.ok(rpcCalls.every(([from]) => from >= bsHead - 20n - 64n), 'RPC only covers the unindexed gap');
 });
 
 test('a fresh index means one small RPC read and the same result', async () => {

@@ -1,6 +1,6 @@
 // Finds our payments among all announcements. The view-tag test discards 255 of 256 strangers cheaply.
 import type { PublicClient } from 'viem';
-import { blockscoutHead, fromBlockscout, fromRpc, type Announcement } from './announcements';
+import { blockscoutHead, blockscoutNewestAnnouncement, fromBlockscout, fromRpc, type Announcement } from './announcements';
 import type { Net } from './chains';
 import { SCHEME_ID, checkAnnouncement, parseMetadata, type StealthKeys } from './stealth';
 
@@ -80,12 +80,17 @@ export async function scan(
     sources.push(fromRpc(net, client, sinceBlock, signal));
   } else {
     const bsHead = await blockscoutHead(net, signal);
-    if (bsHead === null || head - bsHead > MAX_GAP) {
+    // the newest announcement Blockscout lists (0.2.20, bug bounty 16 Nov): its log index can stall hours behind its
+    // block list, and an announcement in between came from neither source. Unreadable = the whole range over RPC.
+    const bsNewest = bsHead === null ? null : await blockscoutNewestAnnouncement(net, signal);
+    if (bsHead === null || bsNewest === null || head - bsHead > MAX_GAP) {
       sources.push(fromRpc(net, client, sinceBlock, signal));
       if (bsHead !== null) indexLag = Number(head - bsHead);
     } else {
-      // Blocks Blockscout hasn't indexed yet come straight from the node, then Blockscout covers the rest.
-      const gapFrom = bsHead > OVERLAP ? bsHead - OVERLAP : 0n;
+      // Blocks above what Blockscout can return come straight from the node, then Blockscout covers the rest: above its
+      // block head, and above its newest announcement (none listed: everything in range comes from the node).
+      const covered = bsNewest === 'none' ? 0n : bsNewest < bsHead ? bsNewest : bsHead;
+      const gapFrom = covered > OVERLAP ? covered - OVERLAP : 0n;
       if (head > bsHead) indexLag = Number(head - bsHead);
       sources.push(fromRpc(net, client, gapFrom > sinceBlock ? gapFrom : sinceBlock, signal));
       sources.push(fromBlockscout(net, sinceMs, signal));
