@@ -43,10 +43,12 @@ export type TokenIn = {
 export type HeldToken = { token: Hex; balance: bigint | null; fromLog: boolean };
 
 /** Why the payers of an address are not fully known. */
-export type FundingGap = 'unread' | 'logs' | 'sender' | 'eth' | 'spent' | 'token' | 'nothing';
+export type FundingGap = 'unread' | 'logs' | 'range' | 'sender' | 'eth' | 'spent' | 'token' | 'nothing';
 export const FUNDING_GAP: Record<FundingGap, string> = {
   unread: 'the chain could not be read',
   logs: 'your RPC endpoint did not answer the token log query this check needs (eth_getLogs without an address, also asked one address at a time). Set an RPC in Settings that answers it',
+  range:
+    'your RPC endpoint answers eth_getLogs for only a short block range at a time, so reading every token sent to this address since the Announcer went live would take thousands of requests. Set an RPC in Settings that answers wide eth_getLogs ranges (your own node, or a provider without a range cap), or turn on Blockscout where the network has it',
   sender: 'the sender of a transaction that paid it could not be read',
   eth: 'part of the ETH on it came from a transaction this app could not find',
   spent:
@@ -69,13 +71,19 @@ export type Funding = {
    * against all of them.
    */
   payers: Hex[];
+  /**
+   * The addresses in `payers` known only as the caller or the sender of an announcement for this address: they moved
+   * nothing to it (0.2.20, bug bounty 17 Nov). H2 still blocks them, with a text that says they announced it.
+   * readFunding always sets it; optional for callers that build a Funding by hand.
+   */
+  announcers?: Hex[];
   /** True only when every source of what the address received was found and its sender read (fail closed). */
   payersKnown: boolean;
   gap: FundingGap | null;
   /**
-   * True when ETH reached the address through a contract on a transaction that did not bring that ETH itself (0.2.12,
-   * bug bounty N02): whoever funded the contract is not on the chain this app reads. H2 then warns instead of "not the
-   * payer". It does not lock Withdraw: payments from a Safe, a smart account or a payout contract look the same.
+   * True when ETH or a token reached the address from a contract, so whoever controls or funded it is not on the chain
+   * this app reads (0.2.12, bug bounty N02: ETH on a call that did not bring it; 0.2.19: a token a contract sent, and ETH
+   * matched by the balance alone; 0.2.20: any ETH a contract sent). H2 then blocks (0.2.19).
    */
   viaContract: boolean;
   /** True when the ETH balance and the Transfer logs to the address were read: what arrived is known. */
@@ -217,13 +225,23 @@ const big = (v: string | number | bigint | null | undefined): bigint | null => {
   }
 };
 
-/** eth_getLogs over [from, to] in ranges of `chunk` blocks; a refused range is retried at half the size, down to MIN_CHUNK. */
-async function logsInRange(r: FundingReader, topics: (Hex | Hex[] | null)[], from: bigint, to: bigint, signal?: AbortSignal, chunk = CHUNK) {
+/** eth_getLogs over [from, to] in ranges of `chunk` blocks; a refused range is retried at half the size, down to MIN_CHUNK.
+ *  `count` is called before each request (0.2.20: the older range has a budget, see logsInOldRange). */
+async function logsInRange(
+  r: FundingReader,
+  topics: (Hex | Hex[] | null)[],
+  from: bigint,
+  to: bigint,
+  signal?: AbortSignal,
+  chunk = CHUNK,
+  count?: () => void,
+) {
   const logs: FundLog[] = [];
   let size = chunk > 0n ? chunk : CHUNK;
   for (let start = from; start <= to; ) {
     if (signal?.aborted) throw new Error('aborted');
     const end = start + size - 1n < to ? start + size - 1n : to;
+    count?.();
     try {
       logs.push(...(await r.getLogs({ fromBlock: start, toBlock: end, topics })));
       start = end + 1n;
@@ -236,6 +254,77 @@ async function logsInRange(r: FundingReader, topics: (Hex | Hex[] | null)[], fro
 }
 
 /**
+ * Most node requests one readFunding pass makes for the token history before its window, when no explorer lists it
+ * (0.2.20, bug bounty 18 Nov). Arbitrum's default endpoint answers eth_getLogs for 30,000 blocks at a time, and that
+ * history starts at the Announcer's deployment, about 300 million blocks back: read one range after another it took
+ * some 33,000 requests (hours) before Withdraw could show who paid. Now a history that needs more requests than this is
+ * not read at all (gap `range`, Withdraw stays locked with a clear reason), and one that fits is read a few ranges at a time.
+ */
+export const OLD_RANGE_CALLS = 4_000;
+const OLD_RANGE_CONCURRENCY = 6;
+/** The older range needs more requests than are left in the budget. */
+class RangeCap extends Error {}
+type OldRangeBudget = { left: number; size: bigint | null };
+
+/**
+ * eth_getLogs over the older range [from, to] within `budget` (0.2.20). The first request asks for the whole range (or
+ * the range size this node answered before), halved while the node refuses it; the rest then goes in ranges of the size
+ * that worked, up to OLD_RANGE_CONCURRENCY at a time. When the remaining ranges need more requests than are left, nothing
+ * more is asked and it throws RangeCap.
+ */
+async function logsInOldRange(
+  r: FundingReader,
+  topics: (Hex | Hex[] | null)[],
+  from: bigint,
+  to: bigint,
+  budget: OldRangeBudget,
+  signal?: AbortSignal,
+): Promise<FundLog[]> {
+  const logs: FundLog[] = [];
+  if (from > to) return logs;
+  const take = () => {
+    if (budget.left <= 0) throw new RangeCap('range');
+    budget.left--;
+  };
+  const whole = to - from + 1n;
+  let size = budget.size !== null && budget.size < whole ? budget.size : whole;
+  let start = from;
+  for (;;) {
+    if (signal?.aborted) throw new Error('aborted');
+    const end = start + size - 1n < to ? start + size - 1n : to;
+    take();
+    try {
+      logs.push(...(await r.getLogs({ fromBlock: start, toBlock: end, topics })));
+      start = end + 1n;
+      break;
+    } catch {
+      if (size <= MIN_CHUNK) throw new Error('logs');
+      size = size / 2n > MIN_CHUNK ? size / 2n : MIN_CHUNK;
+    }
+  }
+  if (size < whole) budget.size = size;
+  const windows: [bigint, bigint][] = [];
+  for (let s = start; s <= to; s += size) windows.push([s, s + size - 1n < to ? s + size - 1n : to]);
+  if (windows.length > budget.left) throw new RangeCap('range');
+  let next = 0;
+  let failed: unknown = null;
+  const worker = async () => {
+    while (next < windows.length && failed === null) {
+      const [a, b] = windows[next++];
+      try {
+        // a range the node refuses now is split like any other; each extra request counts against the budget
+        logs.push(...(await logsInRange(r, topics, a, b, signal, size, take)));
+      } catch (e) {
+        failed ??= e;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(OLD_RANGE_CONCURRENCY, windows.length) }, worker));
+  if (failed !== null) throw failed;
+  return logs;
+}
+
+/**
  * Reads what reached each address and who sent it. ETH: the explorer's incoming transfers (when an explorer is
  * given), each confirmed on the node; EIP-7708 ETH logs where the chain has them; and, while the ETH found does not
  * account for the balance, the plain transactions to the address in the blocks around each announcement. Tokens: one
@@ -244,7 +333,8 @@ async function logsInRange(r: FundingReader, topics: (Hex | Hex[] | null)[], fro
  * the head. A node that refuses a query for a list of addresses is asked one address at a time (0.2.10); an address
  * whose logs still cannot be read gets the gap `logs`. Tokens that arrived before that window are read too (0.2.11):
  * the explorer's token transfers to the address, each confirmed from its receipt on the node, or without an explorer
- * the node itself from the Announcer's start. The ETH found must account for the balance exactly while the address has
+ * the node itself from the Announcer's start, within OLD_RANGE_CALLS requests (0.2.20; beyond that the gap is `range`).
+ * The ETH found must account for the balance exactly while the address has
  * signed nothing (nonce 0); after that only an explorer can list what reached it and what it sent, and since 0.2.11 in
  * must equal the balance plus everything sent and every fee, else the payers stay unknown (`spent`).
  */
@@ -263,6 +353,9 @@ export async function readFunding(
   // address only (`logsUnread`), never sent anywhere else.
   const logsBy = new Map<string, FundLog[]>();
   const logsUnread = new Set<string>();
+  // the older token history needed more node requests than the budget allows (0.2.20): not read, for these addresses
+  const rangeUnread = new Set<string>();
+  const budget: OldRangeBudget = { left: OLD_RANGE_CALLS, size: null };
   const kinds: { topics: (padded: Hex | Hex[]) => (Hex | Hex[] | null)[]; toAt: number }[] = [
     { topics: (to) => [TRANSFER_TOPIC, null, to], toAt: 2 },
     { topics: (to) => [[TRANSFER_SINGLE_TOPIC, TRANSFER_BATCH_TOPIC], null, null, to], toAt: 3 },
@@ -283,23 +376,30 @@ export async function readFunding(
     // The window, and without an explorer for tokens also every block before it from the Announcer's start (0.2.11):
     // a token can reach the address any time before an announcement names it. That older range is asked in one
     // piece first and split while the node refuses it; with an explorer, each address reads it there instead.
-    const ranges: [bigint, bigint, bigint][] = [[from, head, CHUNK]];
-    if (!reader.explorerTokens && from > opts.startBlock) ranges.unshift([opts.startBlock, from - 1n, from - opts.startBlock]);
+    // The older range is read within a request budget, a few ranges at a time (0.2.20, logsInOldRange).
+    const old = !reader.explorerTokens && from > opts.startBlock;
     const read = async (topics: (Hex | Hex[] | null)[], toAt: number) => {
-      for (const [f, t, c] of ranges) for (const l of await logsInRange(reader, topics, f, t, opts.signal, c)) keep(l, toAt);
+      const logs = old ? await logsInOldRange(reader, topics, opts.startBlock, from - 1n, budget, opts.signal) : [];
+      logs.push(...(await logsInRange(reader, topics, from, head, opts.signal, CHUNK)));
+      for (const l of logs) keep(l, toAt);
     };
     for (const kind of kinds)
       for (let i = 0; i < qs.length; i += PER_QUERY) {
         const group = qs.slice(i, i + PER_QUERY).map((q) => pad(q.address));
         try {
           await read(kind.topics(group.length === 1 ? group[0] : group), kind.toAt);
-        } catch {
+        } catch (e) {
+          // too many requests for the older range: asking one address at a time would only need more
+          if (e instanceof RangeCap) {
+            for (const one of group) rangeUnread.add(topicAddr(one));
+            continue;
+          }
           // the node refused the list (some public endpoints limit address lists): one address at a time
           for (const one of group) {
             try {
               await read(kind.topics(one), kind.toAt);
-            } catch {
-              logsUnread.add(topicAddr(one));
+            } catch (e2) {
+              (e2 instanceof RangeCap ? rangeUnread : logsUnread).add(topicAddr(one));
             }
           }
         }
@@ -346,9 +446,10 @@ export async function readFunding(
         }
       } else {
         try {
-          for (const kind of kinds) early.push(...(await logsInRange(reader, kind.topics(pad(q.address)), opts.startBlock, from - 1n, opts.signal, from - opts.startBlock)));
-        } catch {
-          earlyLogs = true;
+          for (const kind of kinds) early.push(...(await logsInOldRange(reader, kind.topics(pad(q.address)), opts.startBlock, from - 1n, budget, opts.signal)));
+        } catch (e) {
+          if (e instanceof RangeCap) rangeUnread.add(a);
+          else earlyLogs = true;
         }
       }
     }
@@ -632,15 +733,26 @@ export async function readFunding(
     // code (a smart wallet, a multisig, a vault), whoever controls it cannot be read, like ETH a contract forwarded. A
     // sender whose code cannot be read counts as a contract (fail closed). A relayed transfer from a plain wallet does not.
     const codeSeen = new Map<string, boolean>();
+    const hasCode = async (a: Hex): Promise<boolean> => {
+      let isContract = codeSeen.get(a);
+      if (isContract === undefined) {
+        const c = reader.code ? await reader.code(a).catch(() => null) : null;
+        isContract = c === null || (typeof c === 'string' && c !== '' && c.toLowerCase() !== '0x');
+        codeSeen.set(a, isContract);
+      }
+      return isContract;
+    };
     for (const t of tokens) {
       if (!t.txFrom || t.from === t.txFrom || !isAddr(t.from)) continue;
-      let isContract = codeSeen.get(t.from);
-      if (isContract === undefined) {
-        const c = reader.code ? await reader.code(t.from).catch(() => null) : null;
-        isContract = c === null || (typeof c === 'string' && c !== '' && c.toLowerCase() !== '0x');
-        codeSeen.set(t.from, isContract);
-      }
-      if (isContract) forwardGap = true;
+      if (await hasCode(t.from)) forwardGap = true;
+    }
+    // ETH a contract sent (0.2.20, bug bounty 25 Nov), checked the same way as a token: before, only tokens were, and ETH
+    // a contract forwarded passed whenever the transaction that triggered it brought as much ETH. That matches amounts,
+    // not money: the contract may have paid from its own balance while the transaction's ETH went elsewhere. ETH whose
+    // sender is the transaction's own sender is not checked: that sender signed it (EIP-3607), like a token it sent itself.
+    for (const e of eth) {
+      if (!e.txFrom || e.from === e.txFrom || !isAddr(e.from)) continue;
+      if (await hasCode(e.from)) forwardGap = true;
     }
     const announcedBy: Hex[] = [];
     for (const x of q.announcements) {
@@ -666,8 +778,11 @@ export async function readFunding(
     );
 
     const payers: Hex[] = [];
-    for (const p of [...announcedBy, ...eth.flatMap((e) => [e.from, e.txFrom]), ...tokens.flatMap((t) => [t.from, t.operator, t.txFrom])])
-      if (isAddr(p) && !payers.includes(low(p))) payers.push(low(p));
+    const moved: Hex[] = [...eth.flatMap((e) => [e.from, e.txFrom]), ...tokens.flatMap((t) => [t.from, t.operator, t.txFrom])].filter(
+      (p): p is Hex => isAddr(p),
+    );
+    for (const p of [...announcedBy, ...moved]) if (isAddr(p) && !payers.includes(low(p))) payers.push(low(p));
+    const announcers = payers.filter((p) => !moved.some((m) => low(m) === p));
 
     const arrived =
       eth.length > 0 ||
@@ -679,9 +794,10 @@ export async function readFunding(
       balance !== null &&
       nonce !== null &&
       (nonce === 0 ? sum() === balance : explorerOk && left !== null && sum() - left === balance);
-    const logsOk = head !== null && !logsUnread.has(a) && !earlyLogs;
+    const logsOk = head !== null && !logsUnread.has(a) && !earlyLogs && !rangeUnread.has(a);
     let gap: FundingGap | null = null;
     if (head === null || balance === null || nonce === null) gap = 'unread';
+    else if (rangeUnread.has(a)) gap = 'range';
     else if (!logsOk) gap = 'logs';
     else if (senderGap) gap = 'sender';
     else if (!ethOk) gap = nonce > 0 ? 'spent' : 'eth';
@@ -694,6 +810,7 @@ export async function readFunding(
       balance,
       nonce,
       payers,
+      announcers,
       payersKnown: gap === null,
       gap,
       viaContract: forwardGap || inferredByBalance,
@@ -835,6 +952,20 @@ export function gasSenders(f: Funding | undefined): Hex[] | null {
     for (const p of [e.from, e.txFrom]) if (isAddr(p) && !covered?.has(low(p)) && !out.includes(low(p))) out.push(low(p));
   }
   return out;
+}
+
+/**
+ * The ETH senders gasSenders leaves out (0.2.20, bug bounty 25 Nov): the ones that sent a token to the address in the
+ * same transaction. That ETH is part of the token payment, so it is not held against its payer, but H5 still compares
+ * these senders with every wallet linked to you (guards.ts gasBundled): before, a key wallet or registrant that sent the
+ * token and its gas in one transaction left the gas list empty, and H5 passed. Lowercase, unique; null like gasSenders.
+ */
+export function bundledGasSenders(f: Funding | undefined): Hex[] | null {
+  if (!f || f.payersKnown !== true) return null;
+  const all = new Set<string>();
+  for (const e of f.eth) for (const p of [e.from, e.txFrom]) if (isAddr(p)) all.add(low(p));
+  const kept = new Set(gasSenders(f) ?? []);
+  return [...all].filter((p) => !kept.has(p as Hex)) as Hex[];
 }
 
 /**
