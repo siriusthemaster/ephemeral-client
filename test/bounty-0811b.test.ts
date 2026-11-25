@@ -134,6 +134,8 @@ const ST = '0x2525252525252525252525252525252525252525' as Hex;
 const payWallet = { chain: mainnet, sendTransaction: async () => ORIG } as never;
 const waitWith = (reason: string | null, status = 'success', repl: { to: string; value: bigint } = { to: ST, value: 1n }) =>
   ({
+    // 0.2.20: the payer's next nonce is read before the wallet is asked (Finish waits for it)
+    getTransactionCount: async () => 0,
     waitForTransactionReceipt: async (p: { onReplaced?: (r: unknown) => void }) => {
       if (reason) p.onReplaced?.({ reason, transaction: { hash: REPL, ...repl }, replacedTransaction: { hash: ORIG }, transactionReceipt: { status } });
       return { transactionHash: reason ? REPL : ORIG, status, logs: [] };

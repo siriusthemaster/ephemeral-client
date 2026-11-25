@@ -278,6 +278,19 @@ export async function registeredMap(client: PublicClient, addrs: readonly string
   return out;
 }
 
+/**
+ * The registry read again, now, for each address and its L2 alias twin (0.2.20, bug bounty 21 Nov): right before a
+ * withdrawal is signed, never an answer from earlier in the tab. A wallet that registered after the page loaded (one that
+ * published your meta-address, say) is then caught. Every address gets an answer: true, false or null (not read).
+ */
+export async function registryNow(client: PublicClient, addrs: readonly string[], twin: (a: string) => string): Promise<Record<string, boolean | null>> {
+  const valid = addrs.filter((a) => typeof a === 'string' && /^0x[0-9a-fA-F]{40}$/.test(a));
+  const need = [...new Set([...valid, ...valid.map((a) => twin(a))].map((a) => a.toLowerCase()))];
+  const m = need.length ? await registeredMap(client, need).catch((): Record<string, boolean | null> => ({})) : {};
+  for (const a of need) if (typeof m[a] !== 'boolean') m[a] = null;
+  return m;
+}
+
 /** Recipient input: a meta-address, an address with a registered meta-address, or an ENS name that resolves to one. */
 export async function resolveRecipient(
   input: string,
@@ -310,6 +323,8 @@ export type SendResult = {
   metadata?: Hex;
   /** Set once the announcement receipt checked out (announcementProblem): only from then on may the payment follow. */
   announced?: boolean;
+  /** The account's next nonce, read right before the wallet is asked for the payment (0.2.20, see PendingPayment). */
+  sendNonce?: number;
 };
 
 /**
@@ -331,7 +346,88 @@ export type PendingPayment = {
    * transaction instead of paying a second time.
    */
   sendingAt?: number;
+  /**
+   * The account's next nonce, read right before the wallet was asked (0.2.20, bug bounty 24 Nov). Until the account has
+   * a mined transaction with this nonce, the payment may still be on its way, so Finish payment waits.
+   */
+  sendNonce?: number;
 };
+
+/**
+ * What this device asked a wallet to pay to a one-time address (0.2.20, bug bounty 24 Nov), kept per chain and one-time
+ * address in localStorage, so every tab and every reload sees it, whatever its own copy of the unfinished payment says.
+ * Written right before the wallet is asked, with the account's next nonce; the hash is added when the wallet returns it.
+ * Removed once the payment confirmed, or when the wallet refused to sign it.
+ */
+export type SentRecord = { at: number; account: string; nonce: number; tx?: Hex };
+export type SentLedger = {
+  get(chainId: number, stealthAddress: string): SentRecord | null;
+  set(chainId: number, stealthAddress: string, r: SentRecord): void;
+  remove(chainId: number, stealthAddress: string): void;
+};
+type KV = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+const memoryKV = (): KV => {
+  const m = new Map<string, string>();
+  return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => void m.set(k, v), removeItem: (k) => void m.delete(k) };
+};
+/** A ledger over a key-value store; localStorage by default, and memory for this page when storage is unavailable. */
+export function sentLedger(store?: KV | null): SentLedger {
+  const mem = memoryKV();
+  const kv = (): KV => {
+    if (store) return store;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) return localStorage;
+    } catch {
+      /* storage blocked */
+    }
+    return mem;
+  };
+  const key = (chainId: number, a: string) => `eph:finish-sent:${chainId}:${a.toLowerCase()}`;
+  const safe = <T>(f: () => T, d: T): T => {
+    try {
+      return f();
+    } catch {
+      return d;
+    }
+  };
+  return {
+    get(chainId, a) {
+      return safe(() => {
+        const raw = kv().getItem(key(chainId, a)) ?? mem.getItem(key(chainId, a));
+        if (!raw) return null;
+        const r = JSON.parse(raw) as SentRecord;
+        const ok =
+          typeof r.at === 'number' &&
+          typeof r.account === 'string' &&
+          /^0x[0-9a-fA-F]{40}$/.test(r.account) &&
+          Number.isSafeInteger(r.nonce) &&
+          r.nonce >= 0 &&
+          (r.tx === undefined || (typeof r.tx === 'string' && /^0x[0-9a-fA-F]{64}$/.test(r.tx)));
+        return ok ? r : null;
+      }, null);
+    },
+    set(chainId, a, r) {
+      const v = JSON.stringify(r);
+      // memory too: a write the storage refuses still holds for this page
+      mem.setItem(key(chainId, a), v);
+      safe(() => kv().setItem(key(chainId, a), v), undefined);
+    },
+    remove(chainId, a) {
+      mem.removeItem(key(chainId, a));
+      safe(() => kv().removeItem(key(chainId, a)), undefined);
+    },
+  };
+}
+const defaultLedger = sentLedger();
+
+/** True when the wallet said the user refused the request (EIP-1193 4001): then nothing was signed or sent. */
+export function isUserRejection(e: unknown): boolean {
+  for (let x: unknown = e, i = 0; x && i < 8; x = (x as { cause?: unknown }).cause, i++) {
+    const o = x as { code?: unknown; name?: unknown };
+    if (o.code === 4001 || o.name === 'UserRejectedRequestError') return true;
+  }
+  return false;
+}
 
 const NOTHING_SENT = 'No ETH was sent.';
 
@@ -397,6 +493,7 @@ export async function sendETH(
   meta: MetaAddress,
   amountWei: bigint,
   onStep: (s: string, partial?: Partial<SendResult>) => void,
+  ledger: SentLedger = defaultLedger,
 ): Promise<SendResult> {
   const g = generateStealthAddress(meta);
   const metadata = metadataForETH(g.viewTag, amountWei);
@@ -430,8 +527,15 @@ export async function sendETH(
   if (problem) throw new Error(problem);
   const announced = { ...g, metadata, announceTx, announced: true };
   onStep(PAY_STEP, announced);
-  const transferTx = await payStealth(wallet, client, account, g.stealthAddress, amountWei, (s, tx) =>
-    onStep(s, tx ? { ...announced, transferTx: tx } : announced),
+  const transferTx = await payStealth(
+    wallet,
+    client,
+    account,
+    g.stealthAddress,
+    amountWei,
+    (s, tx) => onStep(s, tx ? { ...announced, transferTx: tx } : announced),
+    (nonce) => onStep(PAY_STEP, { ...announced, sendNonce: nonce }),
+    ledger,
   );
   return { ...announced, transferTx };
 }
@@ -457,10 +561,31 @@ export async function payStealth(
   stealthAddress: Hex,
   amountWei: bigint,
   onStep: (s: string, transferTx?: Hex) => void,
-  beforeSend?: () => void,
+  beforeSend?: (nonce: number) => void,
+  ledger: SentLedger = defaultLedger,
 ): Promise<Hex> {
-  beforeSend?.();
-  const transferTx = await wallet.sendTransaction({ account, chain: wallet.chain, to: stealthAddress, value: amountWei });
+  // the account's next nonce, before the wallet is asked (0.2.20, bug bounty 24 Nov): Finish payment waits until a
+  // transaction with it is mined. Without it nothing is asked, so a payment is never left in an unknown state.
+  const chainId = client.chain?.id ?? 0;
+  let nonce: number | null = null;
+  try {
+    nonce = await client.getTransactionCount({ address: account, blockTag: 'pending' });
+  } catch {
+    nonce = null;
+  }
+  if (typeof nonce !== 'number' || !Number.isSafeInteger(nonce) || nonce < 0)
+    throw new Error('Could not read your account from the network, so the payment was not sent. Try again in a moment.');
+  ledger.set(chainId, stealthAddress, { at: Date.now(), account, nonce });
+  beforeSend?.(nonce);
+  let transferTx: Hex;
+  try {
+    transferTx = await wallet.sendTransaction({ account, chain: wallet.chain, to: stealthAddress, value: amountWei });
+  } catch (e) {
+    // refused in the wallet: nothing was signed, so nothing can be on its way
+    if (isUserRejection(e)) ledger.remove(chainId, stealthAddress);
+    throw e;
+  }
+  ledger.set(chainId, stealthAddress, { at: Date.now(), account, nonce, tx: transferTx });
   onStep('Waiting for the payment to confirm', transferTx);
   let replaced: { reason: string; hash: Hex; to: string | null; value: bigint } | undefined;
   const receipt = await client.waitForTransactionReceipt({
@@ -469,6 +594,9 @@ export async function payStealth(
       replaced = { reason: r.reason, hash: r.transaction.hash, to: r.transaction.to ?? null, value: r.transaction.value };
     },
   });
+  // mined (this payment, its replacement or a cancel that took its nonce): nothing more is on its way, and what follows
+  // is read from the chain. A wait that failed leaves the record, so Finish keeps waiting (0.2.20).
+  ledger.remove(chainId, stealthAddress);
   if (replaced?.reason === 'cancelled') throw new Error(PAY_PROBLEM.cancelled);
   // a replacement counts only when it pays the same one-time address the same amount (0.2.19, bug bounty #109): a
   // wallet can replace a payment with a transaction to somewhere else, which is not this payment
@@ -482,12 +610,17 @@ export async function payStealth(
 
 export type FinishCheck =
   | { offer: true }
-  | { offer: false; why: 'paid' | 'pending' | 'unseen' | 'funded' | 'announcement' | 'unread' | 'account'; message: string };
+  | { offer: false; why: 'paid' | 'pending' | 'sending' | 'unseen' | 'funded' | 'announcement' | 'unread' | 'account'; message: string };
+
+/** How long a record from 0.2.19 (asked, no hash, no nonce) waits before Finish may be offered again (0.2.20). */
+export const FINISH_SETTLE_MS = 30 * 60_000;
 
 /** Why Finish payment is not offered for an unfinished payment (shown on the card). */
 export const FINISH_PROBLEM = {
   paid: 'This payment was already sent and confirmed. Finish payment is not offered, so it is not paid twice.',
   pending: 'This payment was sent and is waiting to confirm. Finish payment is not offered, so it is not paid twice.',
+  sending:
+    'Your wallet was asked to send this payment, and the network does not show yet whether it did. Finish payment is not offered until it does, so it is not paid twice. Check your wallet: if you rejected it or it was dropped, discard this and send again.',
   unseen:
     'Your wallet sent a payment for this one-time address that the network does not show yet. Finish payment is not offered, so it is not paid twice. Check your wallet: if the payment was dropped, discard this and send again.',
   funded: 'This one-time address already received ETH or sent a transaction, so it was paid. Finish payment is not offered.',
@@ -509,20 +642,39 @@ const orNull = (e: unknown) => {
  * sent) are checked first, then the announcement receipt again with announcementProblem. A read that fails offers
  * nothing.
  */
-export async function checkFinish(client: PublicClient, p: PendingPayment, account?: Address | null): Promise<FinishCheck> {
+export async function checkFinish(
+  client: PublicClient,
+  p0: PendingPayment,
+  account?: Address | null,
+  ledger: SentLedger = defaultLedger,
+  now: () => number = Date.now,
+): Promise<FinishCheck> {
   const no = (why: Exclude<FinishCheck, { offer: true }>['why'], message: string): FinishCheck => ({ offer: false, why, message });
   // the announcement was checked against its caller: only that account may pay it (0.2.15, bug bounty 8 Nov)
   // (a record without a caller is older than that check: the announcement check below refuses it)
-  if (account !== undefined && (!account || (!!p.caller && !same(p.caller, account)))) return no('account', FINISH_PROBLEM.account);
+  if (account !== undefined && (!account || (!!p0.caller && !same(p0.caller, account)))) return no('account', FINISH_PROBLEM.account);
+  // what any tab of this device asked a wallet to pay here (0.2.20, bug bounty 24 Nov), on top of this copy of the record:
+  // another tab, or this page before a reload, may have sent the payment while this copy still says nothing was sent
+  const sent = ledger.get(client.chain?.id ?? 0, p0.stealthAddress);
+  const p: PendingPayment = sent
+    ? { ...p0, transferTx: p0.transferTx ?? sent.tx, sendingAt: p0.sendingAt ?? sent.at, sendNonce: p0.sendNonce ?? sent.nonce }
+    : p0;
+  const payer = (account ?? sent?.account ?? p.caller) as Address | undefined;
   try {
-    // the wallet was asked to pay but the hash never reached the page (0.2.19, bug bounty #51): while the account has a
-    // transaction the network has not mined yet, that may be this payment, so Finish waits
-    if (p.sendingAt && !p.transferTx && account) {
+    // the wallet was asked to pay but the hash never reached the page (0.2.19, bug bounty #51). Since 0.2.20 (bug bounty
+    // 24 Nov) Finish waits until the account has a mined transaction with the nonce read before the wallet was asked:
+    // a payment the wallet broadcast that this RPC does not show yet leaves the pending count equal to the latest one,
+    // which read as "nothing pending" and let Finish pay a second time. A record from 0.2.19, without that nonce, waits
+    // FINISH_SETTLE_MS after it was asked instead.
+    if (p.sendingAt && !p.transferTx) {
+      if (!payer) return no('unread', FINISH_PROBLEM.unread);
       const [latest, pendingCount] = await Promise.all([
-        client.getTransactionCount({ address: account, blockTag: 'latest' }),
-        client.getTransactionCount({ address: account, blockTag: 'pending' }),
+        client.getTransactionCount({ address: payer, blockTag: 'latest' }),
+        client.getTransactionCount({ address: payer, blockTag: 'pending' }),
       ]);
       if (pendingCount > latest) return no('pending', FINISH_PROBLEM.pending);
+      if (typeof p.sendNonce === 'number' ? latest <= p.sendNonce : now() - p.sendingAt < FINISH_SETTLE_MS)
+        return no('sending', FINISH_PROBLEM.sending);
     }
     if (p.transferTx) {
       const paid = await client.getTransactionReceipt({ hash: p.transferTx }).catch(orNull);
@@ -560,17 +712,21 @@ export async function finishPayment(
   account: Address,
   p: PendingPayment,
   onStep: (s: string, transferTx?: Hex) => void,
-  beforeSend?: () => void,
+  beforeSend?: (nonce: number) => void,
+  ledger: SentLedger = defaultLedger,
 ): Promise<Hex> {
   onStep('Checking that nothing was sent yet');
-  const c = await checkFinish(client, p, account);
+  const c = await checkFinish(client, p, account, ledger);
   if (!c.offer) throw new Error(c.message);
   // one Finish at a time for this one-time address, across tabs (0.2.19, bug bounty #42)
   const lock = finishLock(p.stealthAddress);
   if (!lock.take()) throw new Error(FINISH_PROBLEM.otherTab);
   try {
+    // once more with the lock held (0.2.20): another tab may have asked its wallet between the check above and the lock
+    const again = await checkFinish(client, p, account, ledger);
+    if (!again.offer) throw new Error(again.message);
     onStep('Confirm the payment in your wallet');
-    return await payStealth(wallet, client, account, p.stealthAddress, BigInt(p.amountWei), onStep, beforeSend);
+    return await payStealth(wallet, client, account, p.stealthAddress, BigInt(p.amountWei), onStep, beforeSend, ledger);
   } finally {
     lock.release();
   }
@@ -672,13 +828,28 @@ export type WithdrawQuote = {
 
 /** True for an OP-stack network (Base, OP Mainnet): its chain definition names the GasPriceOracle predeploy. */
 const isOpStack = (client: PublicClient) => !!(client.chain as { contracts?: { gasPriceOracle?: unknown } } | undefined)?.contracts?.gasPriceOracle;
+/**
+ * Arbitrum One, Nova and Sepolia (0.2.20, bug bounty 24 Nov). Arbitrum charges the L1 data cost as extra gas, so there is
+ * no separate L1 fee to reserve: the gas estimate holds it. That estimate depends on the transaction's size and on the
+ * L1 price when it is included, so it is taken for the amount really sent, with a margin, and never replaced by 21,000.
+ */
+const ARBITRUM_IDS = new Set([42161, 42170, 421614]);
+const isArbitrum = (client: PublicClient) => ARBITRUM_IDS.has(client.chain?.id ?? 0);
 
 /** Sends the whole ETH balance minus the fee. Network-standard fees only (H4). */
 export async function quoteWithdrawETH(client: PublicClient, from: Address, to: Address): Promise<WithdrawQuote> {
   const [balance, fees] = await Promise.all([client.getBalance({ address: from }), client.estimateFeesPerGas()]);
-  const gas = await client.estimateGas({ account: from, to, value: 1n }).catch(() => 21000n);
   const maxFeePerGas = fees.maxFeePerGas!;
   const maxPriorityFeePerGas = fees.maxPriorityFeePerGas!;
+  let gas: bigint;
+  if (isArbitrum(client)) {
+    // a failed estimate stops the quote: 21,000 gas leaves no room for the L1 part, and the withdrawal would be refused
+    const first = await client.estimateGas({ account: from, to, value: 1n });
+    const margin = (g: bigint) => g + g / 4n;
+    const value = balance - margin(first) * maxFeePerGas;
+    const real = value > 0n ? await client.estimateGas({ account: from, to, value }).catch(() => first) : first;
+    gas = margin(real > first ? real : first);
+  } else gas = await client.estimateGas({ account: from, to, value: 1n }).catch(() => 21000n);
   // On an OP-stack network the L1 data fee is charged from the balance too (0.2.19, bug bounty #110): without it a
   // full-balance withdrawal is rejected for insufficient funds. Read from the GasPriceOracle, plus a quarter as margin
   // (the L1 fee moves between the quote and inclusion); the margin stays on the payment address.
