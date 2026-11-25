@@ -88,7 +88,7 @@ import { downloadCanvas, drawPayCard, drawReceiptCard, shareCanvas } from './lib
 import { STATS_PAGE, STATS_REFRESH_MS, statsSources, stripItems, type StripItem } from './lib/livestats';
 
 declare const __BUILD__: string;
-const VERSION = `0.2.19-beta · build ${typeof __BUILD__ === 'string' ? __BUILD__ : 'dev'}`;
+const VERSION = `0.2.20-beta · build ${typeof __BUILD__ === 'string' ? __BUILD__ : 'dev'}`;
 /** Where this client is served from, e.g. /app/beta/. Pay links point here, not at the site root. */
 const BASE = import.meta.env.BASE_URL || '/';
 const BETA_CAP = parseEther('0.25');
