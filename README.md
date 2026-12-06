@@ -49,6 +49,11 @@ See [SECURITY.md](SECURITY.md). Please report vulnerabilities privately, not in 
 
 ## Changelog
 
+### 0.2.21-beta (6 Dec 2026), Finish lock
+
+- Finish payment keeps the per-address lock alive while a payment is in flight, so a wallet prompt that stays open longer than 10 minutes cannot let a second tab pay the same address. A lock with nothing in flight still expires after 10 minutes.
+- The one-time address and the account are read again right before the wallet is asked to broadcast; a payment is not sent when the address is no longer payable.
+
 ### 0.2.20-beta (25 Nov 2026), bug bounty fixes
 
 - H1 blocks when the registry lookup for the destination fails, even when the registrant list was read.
