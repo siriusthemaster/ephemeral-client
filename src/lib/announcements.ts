@@ -180,6 +180,31 @@ export async function blockscoutHead(net: Net, signal?: AbortSignal): Promise<bi
   }
 }
 
+/**
+ * The block of the newest Announcer log Blockscout lists (0.2.20, bug bounty 16 Nov), 'none' when it lists none, null
+ * when it cannot be read. Blockscout's block list can be current while its log index is hours behind, so the block head
+ * alone does not say which announcements it can return: everything above this block is read from the node instead.
+ */
+export async function blockscoutNewestAnnouncement(net: Net, signal?: AbortSignal): Promise<bigint | 'none' | null> {
+  if (!net.blockscout) return null;
+  try {
+    const res = await fetch(`${net.blockscout}/addresses/${ANNOUNCER}/logs`, { credentials: 'omit', referrerPolicy: 'no-referrer', signal });
+    if (!res.ok) return null;
+    const body = (await res.json()) as BsPage;
+    const items = body.items ?? [];
+    if (!items.length) return 'none';
+    let newest: bigint | null = null;
+    for (const l of items) {
+      const b = typeof l.block_number === 'number' || (typeof l.block_number === 'string' && /^\d+$/.test(l.block_number)) ? BigInt(l.block_number) : null;
+      if (b === null) return null;
+      if (newest === null || b > newest) newest = b;
+    }
+    return newest;
+  } catch {
+    return null;
+  }
+}
+
 /** RPC: eth_getLogs in block ranges, newest range first. */
 export async function* fromRpc(
   net: Net,

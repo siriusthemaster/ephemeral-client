@@ -47,6 +47,24 @@ node test/e2e.mjs http://localhost:4180 ./shots
 
 See [SECURITY.md](SECURITY.md). Please report vulnerabilities privately, not in public issues.
 
+## Changelog
+
+### 0.2.20-beta (25 Nov 2026), bug bounty fixes
+
+- H1 blocks when the registry lookup for the destination fails, even when the registrant list was read.
+- H5 blocks when the registry lookup for a gas sender fails, even when the registrant list was read.
+- H5 checks an ETH sender that also sent a token in the same transaction against your linked wallets.
+- ETH that a contract sent to a payment address locks Withdraw (H2), like a token a contract sent.
+- Finish payment waits until the account's transaction with the nonce read before the wallet was asked is mined, and every tab sees what any tab asked the wallet to pay, so a payment that is sent but not visible yet is never paid twice.
+- Right before a withdrawal is signed, the destination and the gas senders are read from the ERC-6538 registry again; the registrant list is read again after 10 minutes.
+- The EIP-4788 beacon roots contract, the EIP-2935 block hash history contract and the L2 alias of every blocked destination are blocked as destinations.
+- H3 compares a destination with your payments on every network scanned in the same tab.
+- H3 no longer warns when a payment goes again where it already sent something itself (a retry after a failed transaction, the next token); H1 for a registered destination and H2 for an address that only announced a payment no longer claim a link the chain does not show.
+- The default scan reads every block above the newest announcement Blockscout lists from the node, so a stalled Blockscout log index no longer hides payments.
+- Without an explorer, the token history of a payment address is read a few ranges at a time and within 4,000 requests; beyond that Withdraw says to set an RPC that answers wider ranges.
+- Settings and SECURITY.md state that the H1 to H5 checks read the chain through the RPC endpoint you choose.
+- On Arbitrum, the ETH withdrawal quote estimates gas for the amount really sent, with a margin, and never falls back to 21,000 gas.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

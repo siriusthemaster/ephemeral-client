@@ -22,7 +22,10 @@ import {
   registerKeys,
   registeredMeta,
   registeredMap,
+  registryNow,
   ETH_WITHDRAW_PROBLEM,
+  isUserRejection,
+  PAY_PROBLEM,
   waitRegistration,
   resolveRecipient,
   sendETH,
@@ -49,7 +52,6 @@ import {
   POLICY,
   SCAN_RANGES,
   blocking,
-  destinationsFromHistory,
   recheck,
   scanCoverage,
   scanDays,
@@ -61,13 +63,15 @@ import {
   type Check,
   type ScanRange,
 } from './lib/guards';
-import { checkToken, historyAddresses, loadWithdrawalHistory, type TokenCheck } from './lib/history';
+import { checkToken, historyAddresses, loadWithdrawalHistory, type TokenCheck, type Transfer } from './lib/history';
+import { ScanMemory, collectorInput } from './lib/collector';
 import {
   ASSET_UNKNOWN,
   FUNDING_GAP,
   MULTI_ANNOUNCEMENT,
   arrivalBlock,
   blockscoutIncoming,
+  bundledGasSenders,
   blockscoutOutgoing,
   blockscoutTokensIn,
   claimOf,
@@ -189,6 +193,10 @@ export function App() {
   const accountNow = useRef<Address | null>(null);
 
   useEffect(() => discoverWallets(setWallets), []);
+  // forgotten keys take what their scans found in this tab with them (0.2.20)
+  useEffect(() => {
+    if (!keys) scannedNets.clear();
+  }, [keys]);
   useEffect(() => setRpc(load(`eph.rpc.${net.key}`, '')), [net.key]);
 
   const client = useMemo(() => publicClientFor(net, rpc, wallet?.provider), [net, rpc, wallet]);
@@ -582,9 +590,21 @@ type Row = Found & {
 /** A token offered for Withdraw needs confirmed contract code; one without a standard Transfer log is flagged (0.2.8). */
 const tokenOffered = (t: Row['token']) => !!t && t.balance > 0n && t.check?.hasCode === true;
 const tokenFlagged = (t: Row['token']) => !!t && t.balance > 0n && t.check?.standardTransfer !== true;
+/**
+ * The addresses known only from this payment's announcements (callers and announcement transaction senders) that moved
+ * nothing to it, read from the chain (0.2.20, bug bounty 17 Nov). Without the funding read, every caller is one.
+ */
+const announcersOf = (r: Row): Hex[] => {
+  const ann = (r.funding?.announcers ?? []).map((a) => a.toLowerCase());
+  const moved = new Set((r.funding?.payers ?? []).map((a) => a.toLowerCase()).filter((a) => !ann.includes(a)));
+  return [...new Set([...ann, ...r.announcements.map((h) => h.caller.toLowerCase())])].filter((a) => !moved.has(a)) as Hex[];
+};
 
 /** Past withdrawals for H3: being read, read, could not be read, or not read because Blockscout is off in Settings. */
 type HistoryState = 'loading' | 'ok' | 'failed' | 'off';
+
+/** What the scans in this tab found on each network, for H3 (0.2.20, lib/collector.ts). In memory only. */
+const scannedNets = new ScanMemory();
 
 function HistoryNote({ state, range }: { state: HistoryState; range: ScanRange | 'stopped' }) {
   // A limited scan leaves older payments out: H3 says "history incomplete" (scanCoverage), and this says why.
@@ -645,10 +665,15 @@ function Payments(props: {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [err, setErr] = useState('');
   const [open, setOpen] = useState<string | null>(null);
-  const [used, setUsed] = useState<Hex[]>([]); // destinations withdrawn to in this session
-  const [past, setPast] = useState<Hex[]>([]); // destinations rebuilt from chain history after each scan
+  // withdrawals of this session and transfers rebuilt from chain history after each scan, with the payment address each
+  // came from (0.2.20, bug bounty 17 Nov): what a payment sent itself is no "other payment" when it is withdrawn again
+  const [used, setUsed] = useState<Transfer[]>([]);
+  const [past, setPast] = useState<Transfer[]>([]);
   const [history, setHistory] = useState<HistoryState>('loading');
-  const usedAll = useMemo(() => [...past, ...used], [past, used]);
+  const meta = useMemo(() => metaAddressOf(keys), [keys]);
+  /** H3 for one payment: its own and every other payment address, and where the others went, on every network scanned here. */
+  const collectorFor = (r: Row, list: Row[]) =>
+    collectorInput(scannedNets, meta, net.key, r.stealthAddress, list.map((x) => x.stealthAddress), [...past, ...used]);
   const abort = useRef<AbortController | null>(null);
   const histAbort = useRef<AbortController | null>(null);
   const scanning = !!abort.current && progress !== null && rows === null;
@@ -794,7 +819,8 @@ function Payments(props: {
         firstBlock,
       }, paid); // every payment address must be read, else H3 says "history incomplete"
       if (ctrl.signal.aborted) return;
-      setPast(destinationsFromHistory(list.map((r) => r.stealthAddress), res.history));
+      setPast(res.history);
+      scannedNets.remember(meta, net.key, list.map((r) => r.stealthAddress), res.history);
       setHistory(res.ok ? 'ok' : 'failed');
     } catch {
       if (!ctrl.signal.aborted) setHistory('failed');
@@ -819,6 +845,8 @@ function Payments(props: {
       // a scan stopped before the end found only part of your payments (0.2.19, bug bounty #6): never "complete"
       if (ctrl.signal.aborted) setScanned('stopped');
       const list = await refresh(found);
+      // remembered at once, so H3 on another network knows these addresses even before their history loads
+      scannedNets.remember(meta, net.key, list.map((r) => r.stealthAddress), []);
       void loadHistory(list);
     } catch (e) {
       setErr(`${errText(e)} ${SET_RPC}`);
@@ -943,9 +971,8 @@ function Payments(props: {
                 <Withdraw
                   {...props}
                   row={r}
-                  own={rows.map((x) => x.stealthAddress)}
+                  {...collectorFor(r, rows)}
                   otherPayers={rows.filter((x) => x.stealthAddress !== r.stealthAddress).flatMap((x) => x.funding?.payers ?? [])}
-                  used={usedAll}
                   history={history}
                   range={scanned}
                   onRefresh={async () => {
@@ -953,7 +980,8 @@ function Payments(props: {
                   }}
                   reread={() => rereadRow(r)}
                   onDone={(to) => {
-                    setUsed((u) => [...u, to]);
+                    setUsed((u) => [...u, { from: r.stealthAddress, to }]);
+                    scannedNets.withdrawal(meta, net.key, { from: r.stealthAddress, to });
                     refresh(rows);
                   }}
                 />
@@ -1083,6 +1111,8 @@ function Withdraw(props: {
       registrants: regs,
       registered: reg,
       payers: [...(r.funding?.payers ?? []), ...r.announcements.map((h) => h.caller)],
+      // who only announced this payment, read from the chain: still blocked, but not said to have paid (0.2.20)
+      announcers: announcersOf(r),
       payerKnown: known,
       payerViaContract: r.funding?.viaContract === true,
       ownStealthAddresses: own,
@@ -1100,6 +1130,8 @@ function Withdraw(props: {
       hasGas: (r.balance ?? 0n) > 0n,
       // who sent the ETH that pays the gas, from the chain (0.2.10): holding ETH is not enough for H5
       gasFrom: known ? gasSenders(r.funding) : null,
+      // and who sent it together with a token, compared with your linked wallets only (0.2.20)
+      gasBundled: known ? bundledGasSenders(r.funding) : null,
       otherPayers: props.otherPayers ?? [],
       now: chainNow(),
     });
@@ -1126,20 +1158,14 @@ function Withdraw(props: {
     const shownToken = isToken && row.token ? row.token.address.toLowerCase() : null;
     if (freshToken !== shownToken)
       return 'Stopped before signing, nothing was sent: what this payment address holds changed since it was read. Check it above and try again.';
-    // the registry answer for the destination and every gas sender of the fresh reading (0.2.18)
-    let reg = registered;
-    {
-      const base = [to.trim(), ...(gasSenders(fresh.funding) ?? [])];
-      const need = [...base, ...base.filter((a) => /^0x[0-9a-fA-F]{40}$/.test(a)).map((a) => l1Of(a))]
-        .map((a) => a.toLowerCase())
-        .filter((a) => typeof reg[a] !== 'boolean');
-      if (need.length) {
-        const m = await registeredMap(client, need);
-        reg = { ...reg, ...m };
-        for (const a of Object.keys(m)) asked.current.add(a);
-        setRegistered((r) => ({ ...r, ...m }));
-      }
-    }
+    // the registry answer for the destination and every gas sender of the fresh reading (0.2.18), read again now for
+    // each of them (0.2.20, bug bounty 21 Nov): an answer from when the address was typed, or from earlier in a tab left
+    // open, misses a wallet that registered since, such as one that published your meta-address after the page loaded
+    // An address the fresh read could not answer for counts as unread (null), never as its older answer.
+    const m = await registryNow(client, [to.trim(), ...(gasSenders(fresh.funding) ?? [])], l1Of);
+    const reg = { ...registered, ...m };
+    for (const a of Object.keys(m)) asked.current.add(a);
+    setRegistered((r) => ({ ...r, ...m }));
     return recheck(checks, checksFor(fresh, fresh.funding?.payersKnown === true, reg));
   };
 
@@ -1323,24 +1349,29 @@ function Withdraw(props: {
 
 // ------------------------------------------------------------------ Send
 
-const registrantCache = new Map<string, Promise<Hex[] | null>>();
-/** registrantsOf, once per network, read source and meta-address for the page's lifetime; a failed read is asked again
- * next time. With "Read from: RPC" the Registry is read from the node, never from Blockscout (0.2.17, D13). */
+const registrantCache = new Map<string, { at: number; list: Promise<Hex[] | null> }>();
+/** How long a registrant list read stays in use (0.2.20, bug bounty 21 Nov): a tab left open reads it again after this. */
+const REGISTRANTS_TTL_MS = 10 * 60_000;
+/** registrantsOf, once per network, read source and meta-address for REGISTRANTS_TTL_MS (before 0.2.20: the page's
+ * lifetime); a failed read is asked again next time. With "Read from: RPC" the Registry is read from the node, never
+ * from Blockscout (0.2.17, D13). Right before signing, the destination and the gas senders are read from the Registry
+ * directly as well, whatever this list says. */
 function registrantsCached(net: Net, meta: Hex, source: 'blockscout' | 'rpc', client: ReturnType<typeof publicClientFor>): Promise<Hex[] | null> {
   const k = `${net.key}:${source}:${meta.toLowerCase()}`;
-  if (!registrantCache.has(k))
-    registrantCache.set(
-      k,
+  const held = registrantCache.get(k);
+  if (!held || Date.now() - held.at > REGISTRANTS_TTL_MS)
+    registrantCache.set(k, {
+      at: Date.now(),
       // scheme 1 and scheme 0 (0.2.19, bug bounty #23): a wallet that published this meta-address under either counts
-      Promise.all(
+      list: Promise.all(
         [SCHEME_ID, 0n].map((id) => (source === 'rpc' || !net.blockscout ? registrantsOfRpc(net, client, meta, id) : registrantsOf(net, meta, id))),
       ).then(([one, zero]) => {
         const r = one === null || zero === null ? null : ([...new Set([...one, ...zero].map((a) => a.toLowerCase()))] as Hex[]);
         if (r === null) registrantCache.delete(k);
         return r;
       }),
-    );
-  return registrantCache.get(k)!;
+    });
+  return registrantCache.get(k)!.list;
 }
 
 function readPending(key: string): PendingPayment | null {
@@ -1357,7 +1388,8 @@ function readPending(key: string): PendingPayment | null {
       opt(p.metadata, /^0x[0-9a-fA-F]*$/) &&
       opt(p.caller, /^0x[0-9a-fA-F]{40}$/) &&
       opt(p.transferTx, /^0x[0-9a-fA-F]{64}$/) &&
-      (p.sendingAt === undefined || (typeof p.sendingAt === 'number' && Number.isFinite(p.sendingAt)))
+      (p.sendingAt === undefined || (typeof p.sendingAt === 'number' && Number.isFinite(p.sendingAt))) &&
+      (p.sendNonce === undefined || (typeof p.sendNonce === 'number' && Number.isSafeInteger(p.sendNonce) && p.sendNonce >= 0))
       ? p
       : null;
   } catch {
@@ -1427,8 +1459,9 @@ function Send(props: {
           setStep(s);
           if (tx) savePending({ ...p, transferTx: tx });
         },
-        // recorded before the wallet is asked, so a closed page never offers to pay again blindly (0.2.19, #51)
-        () => savePending({ ...p, sendingAt: Date.now() }),
+        // recorded before the wallet is asked, so a closed page never offers to pay again blindly (0.2.19, #51), with
+        // the account's next nonce: Finish waits until a transaction with it is mined (0.2.20)
+        (nonce) => savePending({ ...p, sendingAt: Date.now(), sendNonce: nonce }),
       );
       setRes({ stealthAddress: p.stealthAddress, announceTx: p.announceTx, transferTx });
       savePending(null);
@@ -1436,6 +1469,8 @@ function Send(props: {
     } catch (e) {
       setErr(errText(e));
       setStep('');
+      // refused in the wallet, or cancelled there: nothing can be on its way, so Finish may be offered again (0.2.20)
+      if (isUserRejection(e) || (e instanceof Error && e.message === PAY_PROBLEM.cancelled)) savePending(p);
     }
   };
 
@@ -1474,6 +1509,7 @@ function Send(props: {
     if (!walletClient || !account || !resolved || !wei || wei <= 0n) return;
     setErr('');
     setRes(null);
+    let saved: PendingPayment | null = null;
     try {
       const r = await sendETH(walletClient, client, account, resolved.meta, wei, (s, partial) => {
         setStep(s);
@@ -1481,7 +1517,7 @@ function Send(props: {
         // kept only once the announcement checked out, with what was announced; the payment hash is added as soon as
         // the wallet returns it, so Finish payment is never offered for a payment already sent
         if (partial?.announced && partial.stealthAddress && partial.announceTx) {
-          savePending({
+          saved = {
             stealthAddress: partial.stealthAddress,
             announceTx: partial.announceTx,
             amountWei: wei.toString(),
@@ -1489,9 +1525,13 @@ function Send(props: {
             metadata: partial.metadata,
             caller: account,
             transferTx: partial.transferTx,
-            // the wallet is asked for the payment now: without its hash later, Finish waits (0.2.19, #51)
-            ...(s === PAY_STEP || !partial.transferTx ? { sendingAt: Date.now() } : {}),
-          });
+            // the wallet is asked for the payment now (the step that carries the account's next nonce): without its
+            // hash later, Finish waits (0.2.19, #51) until the account has a mined transaction with that nonce (0.2.20)
+            ...(s === PAY_STEP && typeof partial.sendNonce === 'number' && !partial.transferTx
+              ? { sendingAt: Date.now(), sendNonce: partial.sendNonce }
+              : {}),
+          };
+          savePending(saved);
         }
       });
       setRes(r);
@@ -1500,6 +1540,14 @@ function Send(props: {
     } catch (e) {
       setErr(errText(e));
       setStep('');
+      // the payment was refused in the wallet: nothing can be on its way, so Finish may be offered (0.2.20)
+      const last = saved as PendingPayment | null;
+      if (last && !last.transferTx && isUserRejection(e)) {
+        const { sendingAt: _a, sendNonce: _n, ...rest } = last;
+        void _a;
+        void _n;
+        savePending(rest);
+      }
     }
   };
 
@@ -1590,7 +1638,11 @@ function Send(props: {
           ) : (
             <>
               <div className="k">
-                {fin.why === 'paid' || fin.why === 'funded' ? 'PAYMENT ALREADY SENT' : fin.why === 'pending' ? 'PAYMENT WAITING TO CONFIRM' : 'PAYMENT NOT FINISHED'}
+                {fin.why === 'paid' || fin.why === 'funded'
+                  ? 'PAYMENT ALREADY SENT'
+                  : fin.why === 'pending' || fin.why === 'sending'
+                    ? 'PAYMENT WAITING TO CONFIRM'
+                    : 'PAYMENT NOT FINISHED'}
               </div>
               <p className="small">{fin.message}</p>
               <p className="mono small break">One-time address: {pending.stealthAddress}</p>
@@ -1603,7 +1655,7 @@ function Send(props: {
                 </p>
               ) : null}
               <div className="row">
-                {fin.why === 'pending' || fin.why === 'unseen' || fin.why === 'unread' ? (
+                {fin.why === 'pending' || fin.why === 'sending' || fin.why === 'unseen' || fin.why === 'unread' ? (
                   <button className="btn small" onClick={() => setRecheck((n) => n + 1)}>
                     Check again
                   </button>
@@ -1663,6 +1715,10 @@ function Settings(props: {
       <p className="muted small">
         Your RPC provider sees your IP and the addresses this page reads. Use your own node for the most privacy. Leave empty
         for the default public endpoint.
+      </p>
+      <p className="muted small" data-testid="rpc-trust">
+        The withdrawal checks H1 to H5 read the chain through this endpoint: who paid you, where the ETH for gas came from,
+        the registry and your past withdrawals. An endpoint that answers falsely can make them pass, so set only one you trust.
       </p>
       <label className="lbl" htmlFor="src">
         Where announcements come from

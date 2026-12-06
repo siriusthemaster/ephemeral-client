@@ -4,8 +4,8 @@
 // set, and H2 said "not the payer" for a withdrawal back to the funder. Since 0.2.12 ETH that a contract forwarded
 // counts as paid by the transaction's sender only when that transaction brought at least that much ETH itself; else
 // the real funder cannot be read from the chain, the funding is marked `viaContract` and H2 warns instead of "not the
-// payer". It does not lock Withdraw: a Safe, a smart account or a payout contract paying from its own balance looks the
-// same, and locking would strand those payments. Mocked chain, no network.
+// payer". Since 0.2.19 it blocks (bug bounty #59), and since 0.2.20 any ETH a contract sent counts the same way (see the
+// control tests below). Mocked chain, no network.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { Hex } from 'viem';
@@ -81,9 +81,30 @@ test('N02 (0.2.19): a call that brought less ETH than the contract forwarded blo
   assert.equal(h2(f).level, 'block');
 });
 
-test('N02 control: the caller sent the ETH with the call (a router the payer used): the caller is the payer, nothing locks', async () => {
+// 0.2.20 (bug bounty 25 Nov): ETH a contract sent is checked like a token a contract sent. A matching amount on the
+// call no longer clears it: the router has code, so whoever funded it cannot be read, and Withdraw stays locked. Only
+// when the sender has no code now (a contract created and destroyed in that same transaction) does the 0.2.12 rule
+// below still decide.
+test('N02 control (0.2.20): the caller sent the ETH with the call, but a contract forwarded it: H2 blocks', async () => {
   for (const v of [AMOUNT, AMOUNT + 5n]) {
-    const f = await fund(v);
+    const f = (
+      await readFunding({ ...chain(v), code: async (a) => (a.toLowerCase() === ROUTER ? '0x6080' : '0x') }, [
+        { address: S, announcements: [{ txHash: ANN, caller: ROUTER, blockNumber: 100n }] },
+      ], { startBlock: 0n })
+    )[S.toLowerCase()];
+    assert.equal(f.payersKnown, true, String(f.gap));
+    assert.equal(f.viaContract, true);
+    assert.equal(h2(f).level, 'block');
+  }
+});
+
+test('N02 control: the forwarder has no code now and the caller sent the ETH with the call: the caller is the payer, nothing locks', async () => {
+  for (const v of [AMOUNT, AMOUNT + 5n]) {
+    const f = (
+      await readFunding({ ...chain(v), code: async () => '0x' }, [{ address: S, announcements: [{ txHash: ANN, caller: ROUTER, blockNumber: 100n }] }], {
+        startBlock: 0n,
+      })
+    )[S.toLowerCase()];
     assert.equal(f.payersKnown, true, String(f.gap));
     assert.equal(f.gap, null);
     assert.equal(f.viaContract, false);
