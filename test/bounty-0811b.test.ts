@@ -138,6 +138,8 @@ const waitWith = (reason: string | null, status = 'success', repl: { to: string;
       if (reason) p.onReplaced?.({ reason, transaction: { hash: REPL, ...repl }, replacedTransaction: { hash: ORIG }, transactionReceipt: { status } });
       return { transactionHash: reason ? REPL : ORIG, status, logs: [] };
     },
+    getBalance: async () => 0n,
+    getTransactionCount: async () => 0,
   }) as never;
 
 test('444 8 Nov: a sped-up payment keeps the replacement hash; a cancelled or reverted one is not done', async () => {
@@ -181,6 +183,109 @@ test('0.2.19 (bug bounty #42): Finish payment holds a lock per one-time address 
   assert.equal(b.take(), true, 'free again after release');
   t += 700_000;
   assert.equal(io.finishLock(ST, () => t, store).take(), true, 'a lock left behind for 10 minutes expires');
+});
+
+const memoryStore = () => {
+  const mem = new Map<string, string>();
+  const store = { getItem: (k: string) => mem.get(k) ?? null, setItem: (k: string, v: string) => void mem.set(k, v), removeItem: (k: string) => void mem.delete(k) };
+  return { mem, store };
+};
+const lockKey = `eph:finish-lock:${ST.toLowerCase()}`;
+const lockIdOf = (value: string) => value.slice(value.indexOf('-') + 1);
+
+test('a renewed finish lock stays held past 10 minutes and a second take fails', () => {
+  const { mem, store } = memoryStore();
+  let t = 1_000_000;
+  const a = io.finishLock(ST, () => t, store);
+  assert.equal(a.renew(), false, 'renew does nothing until this tab holds the lock');
+  assert.equal(a.take(), true);
+  const first = mem.get(lockKey)!;
+  const lockId = lockIdOf(first);
+  t += 9 * 60_000;
+  assert.equal(a.renew(), true);
+  const renewed = mem.get(lockKey)!;
+  assert.equal(lockIdOf(renewed), lockId, 'renew keeps the same lock id');
+  assert.equal(Number(renewed.split('-')[0]), t, 'renew rewrites only the timestamp');
+  assert.equal(io.finishLock(ST, () => t, store).renew(), false, 'another tab cannot renew a lock it does not own');
+  assert.equal(mem.get(lockKey), renewed, 'a refused renew does not rewrite the lock');
+  t += 9 * 60_000;
+  assert.ok(t - 1_000_000 > 600_000);
+  assert.equal(io.finishLock(ST, () => t, store).take(), false, 'the renewed lock is still held');
+  a.release();
+  assert.equal(io.finishLock(ST, () => t, store).take(), true, 'the owner can release after renewing');
+});
+
+test('a finish in flight past 10 minutes keeps the lock when it is renewed', () => {
+  // One renew every 60s is the heartbeat Finish payment runs while the payment is in flight.
+  const flight = (renew: boolean) => {
+    const { store } = memoryStore();
+    let t = 5_000_000;
+    const tabA = io.finishLock(ST, () => t, store);
+    assert.equal(tabA.take(), true);
+    const started = t;
+    for (let i = 0; i < 11; i++) {
+      t += 60_000;
+      if (renew) assert.equal(tabA.renew(), true);
+    }
+    assert.ok(t - started > 600_000);
+    return io.finishLock(ST, () => t, store).take();
+  };
+  assert.equal(flight(true), false, 'with renew the other tab cannot take the lock');
+  assert.equal(flight(false), true, 'without renew the lock expires and the other tab can take it');
+});
+
+import { generateStealthAddress, metadataForETH } from '../src/lib/stealth';
+import { META, PAYER, announcementLog, receipt } from './send-mocks';
+
+test('a one-time address that is funded before broadcast is not paid', async () => {
+  const amount = 10n ** 15n;
+  const g = generateStealthAddress(META);
+  const metadata = metadataForETH(g.viewTag, amount);
+  const announceTx = `0x${'cd'.repeat(32)}` as Hex;
+  const sent = { stealthAddress: g.stealthAddress, ephemeralPublicKey: g.ephemeralPublicKey, metadata };
+  const announced = receipt(announceTx, 'success', [announcementLog(sent, { tx: announceTx })]);
+  let balanceReads = 0;
+  const client = {
+    getTransactionReceipt: async ({ hash }: { hash: string }) => {
+      if (hash === announceTx) return announced;
+      throw Object.assign(new Error('nf'), { name: 'TransactionReceiptNotFoundError' });
+    },
+    getTransaction: async () => {
+      throw Object.assign(new Error('nf'), { name: 'TransactionNotFoundError' });
+    },
+    getBalance: async () => {
+      balanceReads += 1;
+      return balanceReads > 1 ? 1n : 0n;
+    },
+    getTransactionCount: async () => 0,
+    waitForTransactionReceipt: async () => {
+      throw new Error('the payment was broadcast');
+    },
+  };
+  let broadcasts = 0;
+  const wallet = {
+    chain: mainnet,
+    sendTransaction: async () => {
+      broadcasts += 1;
+      return ORIG;
+    },
+  };
+  const pending = {
+    stealthAddress: g.stealthAddress,
+    announceTx,
+    amountWei: amount.toString(),
+    ephemeralPublicKey: g.ephemeralPublicKey,
+    metadata,
+    caller: PAYER,
+  };
+  await assert.rejects(io.finishPayment(wallet as never, client as never, PAYER, pending, () => {}), /already received ETH/);
+  assert.equal(broadcasts, 0, 'finishPayment does not broadcast');
+
+  await assert.rejects(
+    io.payStealth(wallet as never, { ...client, getBalance: async () => 1n } as never, PAYER, g.stealthAddress, amount, () => {}),
+    /already received ETH/,
+  );
+  assert.equal(broadcasts, 0, 'payStealth does not broadcast');
 });
 
 const chainFor = (o: { balance?: bigint; nonce?: number }) =>

@@ -457,9 +457,12 @@ export async function payStealth(
   stealthAddress: Hex,
   amountWei: bigint,
   onStep: (s: string, transferTx?: Hex) => void,
-  beforeSend?: () => void,
+  beforeSend?: () => void | Promise<void>,
+  pending?: PendingPayment,
 ): Promise<Hex> {
-  beforeSend?.();
+  await beforeSend?.();
+  // after the caller has prepared the send, and before the wallet is asked to broadcast
+  await recheckBeforeBroadcast(client, account, stealthAddress, pending);
   const transferTx = await wallet.sendTransaction({ account, chain: wallet.chain, to: stealthAddress, value: amountWei });
   onStep('Waiting for the payment to confirm', transferTx);
   let replaced: { reason: string; hash: Hex; to: string | null; value: bigint } | undefined;
@@ -553,14 +556,19 @@ export async function checkFinish(client: PublicClient, p: PendingPayment, accou
   }
 }
 
-/** Finish payment: checkFinish again right before paying, then the payment step; refuses with the reason otherwise. */
+/** How long a finish lock with nothing in flight stays held. A crash that leaves the lock behind clears after this. */
+const FINISH_LOCK_TTL_MS = 600_000;
+/** How often an in-flight Finish rewrites its lock timestamp. Short next to the 10 minute lifetime. */
+const FINISH_LOCK_HEARTBEAT_MS = 60_000;
+
+/** Finish payment: checkFinish before taking the lock, keep that lock alive while the payment is in flight, then pay. */
 export async function finishPayment(
   wallet: WalletClient,
   client: PublicClient,
   account: Address,
   p: PendingPayment,
   onStep: (s: string, transferTx?: Hex) => void,
-  beforeSend?: () => void,
+  beforeSend?: () => void | Promise<void>,
 ): Promise<Hex> {
   onStep('Checking that nothing was sent yet');
   const c = await checkFinish(client, p, account);
@@ -568,42 +576,93 @@ export async function finishPayment(
   // one Finish at a time for this one-time address, across tabs (0.2.19, bug bounty #42)
   const lock = finishLock(p.stealthAddress);
   if (!lock.take()) throw new Error(FINISH_PROBLEM.otherTab);
+  // a wallet prompt can sit open longer than the lock's own lifetime: refresh the timestamp while this payment is in flight
+  const beat = setInterval(() => {
+    lock.renew();
+  }, FINISH_LOCK_HEARTBEAT_MS);
   try {
     onStep('Confirm the payment in your wallet');
-    return await payStealth(wallet, client, account, p.stealthAddress, BigInt(p.amountWei), onStep, beforeSend);
+    return await payStealth(wallet, client, account, p.stealthAddress, BigInt(p.amountWei), onStep, beforeSend, p);
   } finally {
+    clearInterval(beat);
     lock.release();
   }
 }
 
 /**
- * A lock in localStorage, per one-time address (0.2.19, bug bounty #42): Finish payment in two tabs would otherwise
- * pay twice. A lock older than 10 minutes counts as left behind. Without storage the lock always succeeds.
+ * A lock in localStorage, per one-time address: Finish payment in two tabs would otherwise pay twice. The stored value
+ * is `<timestamp>-<lock id>`. A lock older than 10 minutes counts as left behind, so a crash with nothing in flight
+ * still expires. `renew` rewrites only the timestamp, and only while this tab still owns the lock. Without storage the
+ * lock always succeeds.
  */
 export function finishLock(stealthAddress: string, now: () => number = Date.now, store: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | null = typeof localStorage === 'undefined' ? null : localStorage) {
   const key = `eph:finish-lock:${stealthAddress.toLowerCase()}`;
-  const id = `${now()}-${Math.random().toString(36).slice(2)}`;
+  const lockId = Math.random().toString(36).slice(2);
+  const owns = (held: string | null) => {
+    if (!held) return false;
+    const dash = held.indexOf('-');
+    return dash > 0 && held.slice(dash + 1) === lockId;
+  };
+  const stamp = () => `${now()}-${lockId}`;
   return {
     take(): boolean {
       if (!store) return true;
       try {
         const held = store.getItem(key);
         const at = held ? Number(held.split('-')[0]) : NaN;
-        if (held && Number.isFinite(at) && now() - at < 600_000) return false;
+        if (held && Number.isFinite(at) && now() - at < FINISH_LOCK_TTL_MS) return false;
+        const id = stamp();
         store.setItem(key, id);
         return store.getItem(key) === id;
       } catch {
         return true;
       }
     },
+    renew(): boolean {
+      if (!store) return true;
+      try {
+        if (!owns(store.getItem(key))) return false;
+        const id = stamp();
+        store.setItem(key, id);
+        return store.getItem(key) === id;
+      } catch {
+        return false;
+      }
+    },
     release(): void {
       try {
-        if (store && store.getItem(key) === id) store.removeItem(key);
+        if (store && owns(store.getItem(key))) store.removeItem(key);
       } catch {
         /* storage unavailable */
       }
     },
   };
+}
+
+/**
+ * Last look before the payment is broadcast. Finish passes its record and checkFinish runs again (the one-time
+ * address, and a transaction from this account that is still waiting). With no record those same facts are read
+ * directly. A read that fails refuses, so nothing is sent when the check cannot be made.
+ */
+async function recheckBeforeBroadcast(client: PublicClient, account: Address, stealthAddress: Hex, pending?: PendingPayment): Promise<void> {
+  if (pending) {
+    const again = await checkFinish(client, { ...pending, sendingAt: pending.sendingAt ?? Date.now() }, account);
+    if (!again.offer) throw new Error(again.message);
+    return;
+  }
+  try {
+    const [latest, pendingCount, balance, nonce] = await Promise.all([
+      client.getTransactionCount({ address: account, blockTag: 'latest' }),
+      client.getTransactionCount({ address: account, blockTag: 'pending' }),
+      client.getBalance({ address: stealthAddress }),
+      client.getTransactionCount({ address: stealthAddress }),
+    ]);
+    if (pendingCount > latest) throw new Error(FINISH_PROBLEM.pending);
+    if (balance > 0n || nonce > 0) throw new Error(FINISH_PROBLEM.funded);
+  } catch (e) {
+    if (e instanceof Error && (e.message === FINISH_PROBLEM.pending || e.message === FINISH_PROBLEM.funded)) throw e;
+    throw new Error(FINISH_PROBLEM.unread);
+  }
 }
 
 /** Transactions sent from an address. A stealth address with no balance and no sent transaction was never paid. */
