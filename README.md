@@ -1,5 +1,8 @@
 # ephemeral client
 
+[![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+[![live](https://img.shields.io/badge/live-app.ephemeral.money-blue)](https://app.ephemeral.money)
+
 Receive and send ERC-5564 stealth payments on Ethereum, and withdraw them without linking them back to you. A static web app: no server, no account, keys live in the browser tab only.
 
 Live: https://app.ephemeral.money (also at https://ephemeral.money/app/beta/). Docs: https://ephemeral.money/docs/
