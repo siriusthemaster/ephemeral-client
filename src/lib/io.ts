@@ -229,7 +229,11 @@ export async function registerKeys(wallet: WalletClient, account: Address, meta:
  * Waits for a registration and confirms it on chain (0.2.15, bug bounty 8 Nov): the receipt must be a success and carry
  * the Registry's event. A reverted transaction, or one the wallet cancelled, throws: before, any receipt read as done.
  */
-export async function waitRegistration(client: PublicClient, hash: Hex): Promise<void> {
+export async function waitRegistration(
+  client: PublicClient,
+  hash: Hex,
+  expect?: { registrant: Address; meta: Hex },
+): Promise<void> {
   let cancelled = false;
   const r = await client.waitForTransactionReceipt({
     hash,
@@ -240,6 +244,41 @@ export async function waitRegistration(client: PublicClient, hash: Hex): Promise
   if (cancelled) throw new Error('The registration was cancelled in your wallet. Nothing was registered.');
   if (r.status !== 'success' || !r.logs.some((l) => typeof l.address === 'string' && l.address.toLowerCase() === REGISTRY.toLowerCase()))
     throw new Error('The registration failed on chain, so the registry holds no new entry. Nothing was registered: try again.');
+  // CLIENT-03 (bug bounty, 11 Dec): a successful receipt with a Registry log is not proof that the registry now holds
+  // the meta-address this device derived (a replaced or front-run transaction, another tab, a wallet that rewrote the
+  // calldata). Read the registry back at the receipt's block and compare with what was sent.
+  if (expect) {
+    let onChain: Hex | null;
+    try {
+      onChain = await registeredMetaAt(client, expect.registrant, r.blockNumber);
+    } catch {
+      throw new Error('The registration was mined, but the registry could not be read back to confirm it. Check again before sharing your address.');
+    }
+    if (!onChain || onChain.toLowerCase() !== expect.meta.toLowerCase())
+      throw new Error(
+        'The registry holds a different meta-address than the one this wallet derived. Do not share it: register again from this device.',
+      );
+  }
+}
+
+/** registeredMeta at a given block (CLIENT-03 read-back). Falls back to latest when the RPC has no state for it. */
+async function registeredMetaAt(client: PublicClient, registrant: Address, blockNumber?: bigint): Promise<Hex | null> {
+  const read = (bn?: bigint) =>
+    client.readContract({
+      address: REGISTRY,
+      abi: registryAbi,
+      functionName: 'stealthMetaAddressOf',
+      args: [registrant, SCHEME_ID],
+      ...(bn !== undefined ? { blockNumber: bn } : {}),
+    }) as Promise<Hex>;
+  let m: Hex;
+  try {
+    m = await read(blockNumber);
+  } catch (e) {
+    if (blockNumber === undefined) throw e;
+    m = await read();
+  }
+  return m && m !== '0x' ? m : null;
 }
 
 export async function registeredMeta(client: PublicClient, registrant: Address): Promise<Hex | null> {

@@ -468,7 +468,7 @@ function Receive(props: {
     try {
       const h = await registerKeys(walletClient, account, meta);
       setBusy('Waiting for confirmation');
-      await waitRegistration(client, h); // a reverted or cancelled registration is an error, not done (0.2.15)
+      await waitRegistration(client, h, { registrant: account, meta }); // reverted, cancelled or not matching what was sent is an error (0.2.15, CLIENT-03)
       setRegistered('yes');
     } catch (e) {
       setErr(errText(e));
@@ -602,7 +602,7 @@ const announcersOf = (r: Row): Hex[] => {
 };
 
 /** Past withdrawals for H3: being read, read, could not be read, or not read because Blockscout is off in Settings. */
-type HistoryState = 'loading' | 'ok' | 'failed' | 'off';
+type HistoryState = 'loading' | 'ok' | 'failed' | 'off' | 'partial';
 
 /** What the scans in this tab found on each network, for H3 (0.2.20, lib/collector.ts). In memory only. */
 const scannedNets = new ScanMemory();
@@ -625,6 +625,16 @@ function HistoryNote({ state, range }: { state: HistoryState; range: ScanRange |
     return (
       <>
         <p className="busy small">Loading past withdrawals for the collector check…</p>
+        {partial}
+      </>
+    );
+  if (state === 'partial')
+    return (
+      <>
+        <p className="warn-text small" data-testid="history-partial">
+          Another network scanned in this tab has not finished loading its history, so the collector check may miss a link
+          there. Scan that network again and let it finish for a full check.
+        </p>
         {partial}
       </>
     );
@@ -673,8 +683,12 @@ function Payments(props: {
   const [history, setHistory] = useState<HistoryState>('loading');
   const meta = useMemo(() => metaAddressOf(keys), [keys]);
   /** H3 for one payment: its own and every other payment address, and where the others went, on every network scanned here. */
-  const collectorFor = (r: Row, list: Row[]) =>
-    collectorInput(scannedNets, meta, net.key, r.stealthAddress, list.map((x) => x.stealthAddress), [...past, ...used]);
+  const collectorFor = (r: Row, list: Row[]) => {
+    const c = collectorInput(scannedNets, meta, net.key, r.stealthAddress, list.map((x) => x.stealthAddress), [...past, ...used]);
+    return { own: c.own, used: c.used, partial: c.othersIncomplete.length > 0 };
+  };
+  // generation of the scan whose results are on screen: an older scan's or history load's late result is dropped (H3)
+  const gen = useRef(0);
   const abort = useRef<AbortController | null>(null);
   const histAbort = useRef<AbortController | null>(null);
   const scanning = !!abort.current && progress !== null && rows === null;
@@ -790,12 +804,15 @@ function Payments(props: {
    * H3 must remember collectors across reloads and devices without storing anything: read where our own payment
    * addresses already sent funds, from public chain history. Addresses that never sent anything are skipped.
    */
-  const loadHistory = async (list: Row[]) => {
+  const loadHistory = async (list: Row[], scanGen: number, full: boolean) => {
     histAbort.current?.abort();
     const ctrl = new AbortController();
     histAbort.current = ctrl;
     setPast([]);
-    if (source === 'rpc') return setHistory('off');
+    if (source === 'rpc') {
+      scannedNets.remember(meta, net.key, [], [], { gen: scanGen, complete: false });
+      return setHistory('off');
+    }
     setHistory('loading');
     try {
       // Every address that holds or held a payment is read, nonce 0 included: a token can leave an address that never
@@ -819,12 +836,17 @@ function Payments(props: {
         fromBlock: net.announcerStartBlock,
         firstBlock,
       }, paid); // every payment address must be read, else H3 says "history incomplete"
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || gen.current !== scanGen) return;
+      // merged with what earlier scans of this network found; complete only for a full, finished scan (H3, 11 Dec)
+      if (!scannedNets.remember(meta, net.key, list.map((r) => r.stealthAddress), res.history, { gen: scanGen, complete: res.ok && full }))
+        return;
       setPast(res.history);
-      scannedNets.remember(meta, net.key, list.map((r) => r.stealthAddress), res.history);
       setHistory(res.ok ? 'ok' : 'failed');
     } catch {
-      if (!ctrl.signal.aborted) setHistory('failed');
+      if (!ctrl.signal.aborted && gen.current === scanGen) {
+        scannedNets.remember(meta, net.key, [], [], { gen: scanGen, complete: false });
+        setHistory('failed');
+      }
     }
   };
 
@@ -841,19 +863,26 @@ function Payments(props: {
     setHistory('loading');
     setScanned(days);
     setProgress({ checked: 0, found: 0 });
+    const scanGen = scannedNets.begin(meta, net.key);
+    gen.current = scanGen;
     try {
       const found = await scan(net, client, keys, scanDays(days), source, setProgress, ctrl.signal);
+      if (gen.current !== scanGen) return; // a newer scan started meanwhile: its results win
       // a scan stopped before the end found only part of your payments (0.2.19, bug bounty #6): never "complete"
-      if (ctrl.signal.aborted) setScanned('stopped');
+      const stopped = ctrl.signal.aborted;
+      if (stopped) setScanned('stopped');
       const list = await refresh(found);
-      // remembered at once, so H3 on another network knows these addresses even before their history loads
-      scannedNets.remember(meta, net.key, list.map((r) => r.stealthAddress), []);
-      void loadHistory(list);
+      if (gen.current !== scanGen) return;
+      // remembered at once (merged, not replaced), so H3 on another network knows these addresses before their history
+      // loads; this network counts as incomplete until its history is in
+      scannedNets.remember(meta, net.key, list.map((r) => r.stealthAddress), [], { gen: scanGen, complete: false });
+      void loadHistory(list, scanGen, !stopped && days === 'all');
     } catch (e) {
+      if (gen.current !== scanGen) return; // a stale scan's error never replaces a newer scan's results
       setErr(`${errText(e)} ${SET_RPC}`);
       setRows([]);
     } finally {
-      abort.current = null;
+      if (abort.current === ctrl) abort.current = null;
     }
   };
 
@@ -972,9 +1001,9 @@ function Payments(props: {
                 <Withdraw
                   {...props}
                   row={r}
-                  {...collectorFor(r, rows)}
+                  {...(({ own, used }) => ({ own, used }))(collectorFor(r, rows))}
                   otherPayers={rows.filter((x) => x.stealthAddress !== r.stealthAddress).flatMap((x) => x.funding?.payers ?? [])}
-                  history={history}
+                  history={history === 'ok' && collectorFor(r, rows).partial ? 'partial' : history}
                   range={scanned}
                   onRefresh={async () => {
                     if (rows) await refresh(rows);
