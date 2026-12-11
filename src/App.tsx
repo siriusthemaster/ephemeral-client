@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import QRCode from 'qrcode';
 import { erc20Abi, formatEther, formatUnits, isAddress, parseEther, type Address, type Hex, type PublicClient } from 'viem';
 import { NETS, netByChainId, netByKey, netVisible, type Net } from './lib/chains';
+import { probeRpc, rpcUrlProblem, usableStoredRpc } from './lib/rpccheck';
 import { discoverWallets, type WalletInfo } from './lib/wallet';
 import {
   balancesOf,
@@ -178,7 +179,7 @@ export function App() {
   const net = netVisible(netPicked, netFlags) ? netPicked : NETS[0];
   // the RPC endpoint of the network actually shown, not of the stored one: a stored beta network opened without ?l2
   // falls back to Ethereum, and its endpoint must not answer for Ethereum (0.2.15, bug bounty 8 Nov)
-  const [rpc, setRpc] = useState(load(`eph.rpc.${net.key}`, ''));
+  const [rpc, setRpc] = useState(usableStoredRpc(load(`eph.rpc.${net.key}`, '')));
   const [source, setSource] = useState<'blockscout' | 'rpc'>(load('eph.source', 'blockscout') as 'blockscout' | 'rpc');
   const [tab, setTab] = useState<Tab>(payTo ? 'send' : 'receive');
 
@@ -197,7 +198,7 @@ export function App() {
   useEffect(() => {
     if (!keys) scannedNets.clear();
   }, [keys]);
-  useEffect(() => setRpc(load(`eph.rpc.${net.key}`, '')), [net.key]);
+  useEffect(() => setRpc(usableStoredRpc(load(`eph.rpc.${net.key}`, ''))), [net.key]);
 
   const client = useMemo(() => publicClientFor(net, rpc, wallet?.provider), [net, rpc, wallet]);
   // Every read that carries the payment addresses (Receive: scan, funding, history, token checks, withdraw) goes to the
@@ -1688,6 +1689,27 @@ function Settings(props: {
   hasKeys: boolean;
 }) {
   const { dev, l2, net, setNetKey, rpc, setRpc, source, setSource, forget, hasKeys } = props;
+  // The typed endpoint is a draft: it is checked (URL, then eth_chainId against this network) and only saved when it works.
+  const [draft, setDraft] = useState(rpc);
+  const [rpcMsg, setRpcMsg] = useState<{ kind: 'ok' | 'err' | 'run'; text: string } | null>(null);
+  useEffect(() => setDraft(rpc), [rpc]);
+  useEffect(() => setRpcMsg(null), [net.key]);
+  const saveRpc = async () => {
+    const v = draft.trim();
+    if (!v) {
+      setRpc('');
+      setRpcMsg({ kind: 'ok', text: 'Using the default public endpoint.' });
+      return;
+    }
+    const bad = rpcUrlProblem(v);
+    if (bad) return setRpcMsg({ kind: 'err', text: bad });
+    setRpcMsg({ kind: 'run', text: 'Checking the endpoint...' });
+    const err = await probeRpc(v, net.chain.id, net.label);
+    if (err) return setRpcMsg({ kind: 'err', text: err });
+    setRpc(v);
+    setRpcMsg({ kind: 'ok', text: `Saved. The endpoint answers for ${net.label}.` });
+  };
+  const dirty = draft.trim() !== rpc;
   return (
     <section className="card">
       <div className="k">SETTINGS</div>
@@ -1708,10 +1730,37 @@ function Settings(props: {
         id="rpc"
         className="input mono"
         placeholder={net.rpc}
-        value={rpc}
-        onChange={(e) => setRpc(e.target.value.trim())}
+        value={draft}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          setRpcMsg(null);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') void saveRpc();
+        }}
         spellCheck={false}
+        aria-describedby="rpc-msg"
       />
+      <div className="row" style={{ marginTop: 8 }}>
+        <button className="btn" data-testid="rpc-save" disabled={!dirty || rpcMsg?.kind === 'run'} onClick={() => void saveRpc()}>
+          {draft.trim() ? 'Check and save' : 'Use the default'}
+        </button>
+        {rpc && draft.trim() && (
+          <button
+            className="btn"
+            data-testid="rpc-default"
+            onClick={() => {
+              setRpc('');
+              setRpcMsg({ kind: 'ok', text: 'Using the default public endpoint.' });
+            }}
+          >
+            Use the default
+          </button>
+        )}
+      </div>
+      <p id="rpc-msg" role="status" data-testid="rpc-msg" className={rpcMsg?.kind === 'err' ? 'warn-text small' : 'muted small'}>
+        {rpcMsg ? rpcMsg.text : dirty ? 'Not saved yet. Press Check and save.' : rpc ? `Using your endpoint for ${net.label}.` : ''}
+      </p>
       <p className="muted small">
         Your RPC provider sees your IP and the addresses this page reads. Use your own node for the most privacy. Leave empty
         for the default public endpoint.
