@@ -145,6 +145,11 @@ export type FundingReader = {
    * trace could not be read completely; left out or a throw = the node has no traces.
    */
   traceTransfers?: (hash: Hex) => Promise<{ from: string; to: string; value: bigint }[] | null>;
+  /**
+   * Every contract address created (CREATE/CREATE2) in a non-reverted frame of one transaction, from a call trace
+   * (debug_traceTransaction with callTracer). null = unread/malformed; left out or a throw = the node has no traces.
+   */
+  traceCreated?: (hash: Hex) => Promise<Hex[] | null>;
 };
 
 /** Blocks before an announcement read for ETH that arrived shortly before it, without an explorer (0.2.18). */
@@ -168,6 +173,28 @@ export function traceEthMoves(trace: unknown): { from: Hex; to: Hex; value: bigi
     if (value > 0n && typeof f.type === 'string' && kinds.has(f.type.toUpperCase())) {
       if (!isAddr(f.from) || !isAddr(f.to)) return false;
       out.push({ from: low(f.from), to: low(f.to), value });
+    }
+    return f.calls === undefined || f.calls === null || (Array.isArray(f.calls) && f.calls.every((c) => walk(c, depth + 1)));
+  };
+  return walk(trace, 0) ? out : null;
+}
+
+/**
+ * Every contract address created (CREATE/CREATE2) in a non-reverted frame of a callTracer trace, at any depth.
+ * A reverted frame creates nothing below it; a malformed frame makes the whole trace unread (null).
+ */
+export function traceCreatedAddresses(trace: unknown): Hex[] | null {
+  const out: Hex[] = [];
+  const walk = (node: unknown, depth: number): boolean => {
+    if (!node || typeof node !== 'object' || depth > 1024) return false;
+    const f = node as { type?: unknown; to?: unknown; error?: unknown; calls?: unknown };
+    if (typeof f.error === 'string' && f.error !== '') return true;
+    if (typeof f.type === 'string') {
+      const kind = f.type.toUpperCase();
+      if (kind === 'CREATE' || kind === 'CREATE2') {
+        if (!isAddr(f.to)) return false;
+        out.push(low(f.to));
+      }
     }
     return f.calls === undefined || f.calls === null || (Array.isArray(f.calls) && f.calls.every((c) => walk(c, depth + 1)));
   };
@@ -411,6 +438,13 @@ export async function readFunding(
     const k = h.toLowerCase();
     if (!txCache.has(k)) txCache.set(k, reader.tx(h).catch(() => null));
     return txCache.get(k)!;
+  };
+  const createdCache = new Map<string, Promise<Hex[] | null>>();
+  const createdOf = (h: Hex): Promise<Hex[] | null> => {
+    if (!reader.traceCreated) return Promise.resolve(null);
+    const k = h.toLowerCase();
+    if (!createdCache.has(k)) createdCache.set(k, reader.traceCreated(h).catch(() => null));
+    return createdCache.get(k)!;
   };
 
   const one = async (q: FundingQuery): Promise<Funding> => {
@@ -744,15 +778,30 @@ export async function readFunding(
     };
     for (const t of tokens) {
       if (!t.txFrom || t.from === t.txFrom || !isAddr(t.from)) continue;
-      if (await hasCode(t.from)) forwardGap = true;
+      if (await hasCode(t.from)) {
+        forwardGap = true;
+        continue;
+      }
+      // Empty eth_getCode at latest does not prove t.from was a plain EOA: a pre-funded CREATE/CREATE2 constructor can
+      // transfer tokens and halt with RETURN(0,0) (empty runtime code) or SELFDESTRUCT in the same tx (EIP-6780).
+      // Only a direct call to the token contract (e.g. relayed transferFrom / EIP-3009) or a call trace proving t.from
+      // was not created in this tx clears it; otherwise fail closed.
+      const x = await txOf(t.tx);
+      if (!x || !isAddr(x.to)) {
+        forwardGap = true;
+      } else if (low(x.to) !== t.token) {
+        const created = await createdOf(t.tx);
+        if (created === null || created.some((addr) => isAddr(addr) && low(addr) === t.from)) forwardGap = true;
+      }
     }
-    // ETH a contract sent (0.2.20, bug bounty 25 Nov), checked the same way as a token: before, only tokens were, and ETH
-    // a contract forwarded passed whenever the transaction that triggered it brought as much ETH. That matches amounts,
-    // not money: the contract may have paid from its own balance while the transaction's ETH went elsewhere. ETH whose
-    // sender is the transaction's own sender is not checked: that sender signed it (EIP-3607), like a token it sent itself.
+    // Internal ETH transfer from an address other than tx.from: in the EVM, an address !== tx.from cannot send ETH
+    // without executing code in its context (deployed contract, pre-funded CREATE/CREATE2 constructor returning empty
+    // code, same-tx SELFDESTRUCT under EIP-6780, or EIP-7702 delegated code). eth_getCode at latest cannot rule out a
+    // pre-funded constructor, and matching tx.value does not prove who funded it (tx.value can be refunded to tx.from).
+    // ETH whose sender is tx.from itself is not checked: that sender signed it (EIP-3607).
     for (const e of eth) {
       if (!e.txFrom || e.from === e.txFrom || !isAddr(e.from)) continue;
-      if (await hasCode(e.from)) forwardGap = true;
+      forwardGap = true;
     }
     const announcedBy: Hex[] = [];
     for (const x of q.announcements) {
