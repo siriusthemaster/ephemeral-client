@@ -130,8 +130,54 @@ export type GuardInput = {
   otherPayers?: Hex[];
   /** For a token withdrawal: the token contract. Sending the token to its own contract is blocked like a burn (0.2.10). */
   tokenAddress?: Hex;
+  /** Destination runtime bytecode (eth_getCode) for EIP-7702 address-poisoning delegate check. */
+  destCode?: string | null;
   now: number;
 };
+
+/** Delegates seen behind EIP-7702 look-alike address-poisoning accounts (matches @ephmoney/stealth-receive). */
+export const KNOWN_POISONING_DELEGATES: readonly string[] = Object.freeze([
+  '0x7bafbc8c81159fddf5e1b825d7ba88de0007e40a',
+  '0x0bcbff74764ca86325f0a3acfc3ded47f2e7f9be',
+]);
+
+export function parseEip7702Delegation(code: string | null | undefined): string | null {
+  if (typeof code !== 'string') return null;
+  const hex = code.toLowerCase();
+  if (hex.length !== 2 + 46 || !hex.startsWith('0xef0100') || !/^0x[0-9a-f]+$/.test(hex)) return null;
+  return `0x${hex.slice(8)}`;
+}
+
+export function isKnownPoisoningCode(code: string | null | undefined): boolean {
+  const del = parseEip7702Delegation(code);
+  return del !== null && KNOWN_POISONING_DELEGATES.includes(del);
+}
+
+/**
+ * Compare click-time withdraw quote against the quote shown on screen.
+ * Stops signing if the network fee jumped materially (>25% or >0.001 ETH) or the received amount dropped >5%.
+ */
+export function quoteFeeDrift(
+  shownFee: bigint,
+  freshFee: bigint,
+  shownValue?: bigint,
+  freshValue?: bigint,
+): string | null {
+  const feeIncrease = freshFee - shownFee;
+  const feeJumped =
+    feeIncrease > 0n &&
+    ((shownFee > 0n && feeIncrease * 100n > shownFee * 25n) || feeIncrease > 1_000_000_000_000_000n);
+  const valueDropped =
+    shownValue !== undefined &&
+    freshValue !== undefined &&
+    shownValue > 0n &&
+    freshValue < shownValue &&
+    (shownValue - freshValue) * 100n > shownValue * 5n;
+  if (feeJumped || valueDropped) {
+    return 'Stopped before signing, nothing was sent: the network fee changed since this quote was shown. Review the updated quote and click Withdraw again.';
+  }
+  return null;
+}
 
 export const NON_STANDARD_TOKEN = 'Unknown or non-standard token: withdrawing it may link payments.';
 
@@ -222,6 +268,13 @@ export function withdrawChecks(g: GuardInput, policy: Policy = DEFAULT_POLICY): 
   // strict: a mixed-case address with a wrong checksum is most likely a typo, so it is refused
   if (!isAddress(dest)) return [{ id: 'addr', level: 'block', text: 'Enter a valid Ethereum address.' }];
   if (same(dest, g.stealthAddress)) out.push({ id: 'self', level: 'block', text: 'That is the payment address itself.' });
+  if (isKnownPoisoningCode(g.destCode)) {
+    out.push({
+      id: 'poison',
+      level: 'block',
+      text: 'This destination delegates under EIP-7702 to a known address-poisoning contract. It is likely a look-alike address from transfer history.',
+    });
+  }
 
   // H1 registrant reuse: the key wallet, a connected wallet, or any wallet that published this meta-address. Always blocks.
   const registrants = Array.isArray(g.registrants) ? g.registrants.filter((r): r is Hex => typeof r === 'string') : [];

@@ -859,6 +859,10 @@ export async function balancesOf(client: PublicClient, addresses: Hex[]): Promis
 }
 
 /** A token's symbol, decimals and the holder's balance. `balance` is null when balanceOf could not be read: unknown, never zero (0.2.12). */
+export const MAX_TOKEN_DECIMALS = 36;
+export const isSaneDecimals = (d: unknown): d is number =>
+  typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= MAX_TOKEN_DECIMALS;
+
 export async function tokenInfo(client: PublicClient, token: Address, holder: Address) {
   const [symbol, decimals, balance] = await Promise.all([
     client.readContract({ address: token, abi: erc20Abi, functionName: 'symbol' }).catch(() => 'token'),
@@ -868,11 +872,13 @@ export async function tokenInfo(client: PublicClient, token: Address, holder: Ad
       .then((b) => (typeof b === 'bigint' && b >= 0n ? b : null))
       .catch(() => null),
   ]);
+  const rawDec = Number(decimals);
+  const sane = isSaneDecimals(rawDec);
   return {
     symbol: String(symbol),
-    decimals: Number(decimals),
+    decimals: sane ? rawDec : 0,
     balance,
-    formatted: balance === null ? '' : formatUnits(balance, Number(decimals)),
+    formatted: balance === null ? '' : sane ? formatUnits(balance, rawDec) : `${balance} (raw units)`,
   };
 }
 

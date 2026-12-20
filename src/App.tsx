@@ -46,7 +46,7 @@ import {
 import { KEY_MESSAGE_V1, SCHEME_ID, metaAddressOf, metaAddressURI, paymentKeyFor, type MetaAddress } from './lib/stealth';
 import { registrantsOf, registrantsOfRpc } from './lib/announcements';
 import { scan, type Found, type ScanProgress } from './lib/scan';
-import {
+import { quoteFeeDrift,
   DEFAULT_SCAN_RANGE,
   NON_STANDARD_TOKEN,
   POLICY,
@@ -1098,9 +1098,18 @@ function Withdraw(props: {
   const funding = row.funding;
   const payerKnown = !rereading && funding?.payersKnown === true;
   // the asset comes from the chain too: the token Withdraw offers is one the address holds, whatever any announcement says
+  const [destCode, setDestCode] = useState<string | null>(null);
+  useEffect(() => {
+    setDestCode(null);
+    const d = to.trim();
+    if (!isAddress(d)) return;
+    let live = true;
+    client.getCode({ address: d }).then((c) => live && setDestCode(c ?? '0x')).catch(() => live && setDestCode(null));
+    return () => { live = false; };
+  }, [to, client]);
   const isToken = !!row.token && row.token.balance > 0n;
   /** The checks for one reading of this payment: the one shown, and the one read again right before signing. */
-  const checksFor = (r: Row, known: boolean, reg: Record<string, boolean | null> = registered): Check[] => {
+  const checksFor = (r: Row, known: boolean, reg: Record<string, boolean | null> = registered, code: string | null = destCode): Check[] => {
     const tok = !!r.token && r.token.balance > 0n;
     return withdrawChecks({
       destination: to.trim(),
@@ -1133,12 +1142,13 @@ function Withdraw(props: {
       // and who sent it together with a token, compared with your linked wallets only (0.2.20)
       gasBundled: known ? bundledGasSenders(r.funding) : null,
       otherPayers: props.otherPayers ?? [],
+      destCode: code,
       now: chainNow(),
     });
   };
   const checks: Check[] = useMemo(
     () => (to ? checksFor(row, payerKnown) : []),
-    [to, row, funding, account, keys, payerKnown, own, used, isToken, history, range, props.otherPayers, regs, registered, registryDirect, chainClock],
+    [to, row, funding, account, keys, payerKnown, own, used, isToken, history, range, props.otherPayers, regs, registered, registryDirect, chainClock, destCode],
   );
   const blocked = blocking(checks);
   const warns = warnings(checks);
@@ -1166,7 +1176,9 @@ function Withdraw(props: {
     const reg = { ...registered, ...m };
     for (const a of Object.keys(m)) asked.current.add(a);
     setRegistered((r) => ({ ...r, ...m }));
-    return recheck(checks, checksFor(fresh, fresh.funding?.payersKnown === true, reg));
+    const freshCode = isAddress(to.trim()) ? await client.getCode({ address: to.trim() as Address }).catch(() => destCode) : null;
+    setDestCode(freshCode ?? null);
+    return recheck(checks, checksFor(fresh, fresh.funding?.payersKnown === true, reg, freshCode ?? null));
   };
 
   useEffect(() => {
@@ -1196,6 +1208,12 @@ function Withdraw(props: {
       setBusy('Signing in this tab with the payment key and sending');
       const pk = paymentKeyFor([keys, keys.legacy], row.stealthAddress, row.ephemeralPubKey);
       const fresh = await quoteWithdrawETH(client, row.stealthAddress, to.trim() as Address);
+      const drift = quoteFeeDrift(quote.gas * quote.maxFeePerGas, fresh.gas * fresh.maxFeePerGas, quote.value, fresh.value);
+      if (drift) {
+        setQuote(fresh);
+        setErr(drift);
+        return setBusy('');
+      }
       const h = await withdrawETH(net, rpc, pk, to.trim() as Address, fresh);
       setTx(h);
       setTxState('pending');
@@ -1853,6 +1871,12 @@ function WithdrawToken(props: {
       const pk = paymentKeyFor([keys, keys.legacy], row.stealthAddress, row.ephemeralPubKey);
       setBusy(`Sending ${props.token.symbol}, signed in this tab with the payment key`);
       const fresh = await quoteWithdrawToken(client, row.stealthAddress, token, dest);
+      const drift = quoteFeeDrift(quote.gas * quote.maxFeePerGas, fresh.gas * fresh.maxFeePerGas);
+      if (drift) {
+        setQuote(fresh);
+        setErr(drift);
+        return setBusy('');
+      }
       const balanceOf = (t: Address) =>
         client.readContract({ address: t, abi: erc20Abi, functionName: 'balanceOf', args: [row.stealthAddress] }) as Promise<bigint>;
       // the ETH left over from gas follows only once the token has left, and only after the last token (0.2.11). The
