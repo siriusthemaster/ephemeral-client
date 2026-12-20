@@ -524,8 +524,50 @@ export const warnings = (c: Check[]) => c.filter((x) => x.level === 'warn');
  * or a warning that was not on screen, stops the withdrawal with the reason: a payer whose payment arrived after the
  * list was read is caught here, not after the funds went back to it.
  */
-export function recheck(shown: Check[], fresh: Check[]): string | null {
-  const b = fresh.find((c) => c.level === 'block');
+/**
+ * Whether a blocking check is eligible for an explicit user override (Surprise R01 / SEC-2026-018):
+ * only H2 viaContract and H5 linked-wallet/unreadable-registry gas blocks, which a third party can
+ * trigger with 1 wei dust (an unsolicited contract transfer or a permissionless ERC-6538 registrant
+ * plus 1 wei EOA ETH). Hard blocks (invalid or poisoned destination, H1, direct H2 payer match,
+ * unknown payer, missing gas, invalid token) are never overridable.
+ */
+export function isOverridableBlock(c: Check): boolean {
+  if (c.level !== 'block') return false;
+  if (c.id === 'H2' && c.text === H2_VIA_CONTRACT) return true;
+  if (
+    c.id === 'H5' &&
+    (c.text.startsWith('H5: the ETH for gas on this payment came from a linked wallet') || c.text === H5_REGISTRY_UNREAD)
+  )
+    return true;
+  return false;
+}
+
+/**
+ * True when checks contain at least one overridable block and NO non-overridable hard blocks.
+ * Only then may the UI offer the explicit opt-in override with a privacy warning.
+ */
+export function canOverrideBlocks(checks: Check[]): boolean {
+  const blocks = checks.filter((c) => c.level === 'block');
+  return blocks.length > 0 && blocks.every(isOverridableBlock);
+}
+
+/**
+ * Effective blocking state after applying an explicit user override.
+ * By default (override === false), every block locks Withdraw (fail closed).
+ * When override === true, only overridable blocks (H2 viaContract / H5 linked gas) are bypassed;
+ * any hard block still locks Withdraw.
+ */
+export function effectiveBlocking(checks: Check[], override: boolean): boolean {
+  if (!override) return blocking(checks);
+  return checks.some((c) => c.level === 'block' && !isOverridableBlock(c));
+}
+
+export function recheck(shown: Check[], fresh: Check[], overriddenBlocks = false): string | null {
+  const b = fresh.find(
+    (c) =>
+      c.level === 'block' &&
+      !(overriddenBlocks && isOverridableBlock(c) && shown.some((s) => s.level === 'block' && s.id === c.id && s.text === c.text)),
+  );
   if (b) return `Stopped before signing, nothing was sent. ${b.text}`;
   const confirmed = new Set(shown.filter((c) => c.level === 'warn').map((c) => `${c.id}|${c.text}`));
   const added = fresh.find((c) => c.level === 'warn' && !confirmed.has(`${c.id}|${c.text}`));
