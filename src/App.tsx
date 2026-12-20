@@ -46,12 +46,14 @@ import {
 import { KEY_MESSAGE_V1, SCHEME_ID, metaAddressOf, metaAddressURI, paymentKeyFor, type MetaAddress } from './lib/stealth';
 import { registrantsOf, registrantsOfRpc } from './lib/announcements';
 import { scan, type Found, type ScanProgress } from './lib/scan';
-import {
+import { quoteFeeDrift,
   DEFAULT_SCAN_RANGE,
   NON_STANDARD_TOKEN,
   POLICY,
   SCAN_RANGES,
   blocking,
+  canOverrideBlocks,
+  effectiveBlocking,
   recheck,
   scanCoverage,
   scanDays,
@@ -79,6 +81,7 @@ import {
   orderTokens,
   paymentView,
   readFunding,
+  viaContractForAsset,
   type Funding,
   type PaymentView,
 } from './lib/funding';
@@ -1098,9 +1101,18 @@ function Withdraw(props: {
   const funding = row.funding;
   const payerKnown = !rereading && funding?.payersKnown === true;
   // the asset comes from the chain too: the token Withdraw offers is one the address holds, whatever any announcement says
+  const [destCode, setDestCode] = useState<string | null>(null);
+  useEffect(() => {
+    setDestCode(null);
+    const d = to.trim();
+    if (!isAddress(d)) return;
+    let live = true;
+    client.getCode({ address: d }).then((c) => live && setDestCode(c ?? '0x')).catch(() => live && setDestCode(null));
+    return () => { live = false; };
+  }, [to, client]);
   const isToken = !!row.token && row.token.balance > 0n;
   /** The checks for one reading of this payment: the one shown, and the one read again right before signing. */
-  const checksFor = (r: Row, known: boolean, reg: Record<string, boolean | null> = registered): Check[] => {
+  const checksFor = (r: Row, known: boolean, reg: Record<string, boolean | null> = registered, code: string | null = destCode): Check[] => {
     const tok = !!r.token && r.token.balance > 0n;
     return withdrawChecks({
       destination: to.trim(),
@@ -1114,7 +1126,7 @@ function Withdraw(props: {
       // who only announced this payment, read from the chain: still blocked, but not said to have paid (0.2.20)
       announcers: announcersOf(r),
       payerKnown: known,
-      payerViaContract: r.funding?.viaContract === true,
+      payerViaContract: r.view?.assetUnknown ? r.funding?.viaContract === true : viaContractForAsset(r.funding, tok ? r.token?.address : null),
       ownStealthAddresses: own,
       usedDestinations: used,
       // a limited scan range is never complete, for past withdrawals and for our own addresses
@@ -1133,18 +1145,27 @@ function Withdraw(props: {
       // and who sent it together with a token, compared with your linked wallets only (0.2.20)
       gasBundled: known ? bundledGasSenders(r.funding) : null,
       otherPayers: props.otherPayers ?? [],
+      destCode: code,
       now: chainNow(),
     });
   };
   const checks: Check[] = useMemo(
     () => (to ? checksFor(row, payerKnown) : []),
-    [to, row, funding, account, keys, payerKnown, own, used, isToken, history, range, props.otherPayers, regs, registered, registryDirect, chainClock],
+    [to, row, funding, account, keys, payerKnown, own, used, isToken, history, range, props.otherPayers, regs, registered, registryDirect, chainClock, destCode],
   );
-  const blocked = blocking(checks);
+  const [overrideBlock, setOverrideBlock] = useState(false);
+  const canOverride = canOverrideBlocks(checks);
+  const blocked = effectiveBlocking(checks, canOverride && overrideBlock);
   const warns = warnings(checks);
   // a confirmation covers the warnings on screen only: when they change, it has to be given again (0.2.11)
   const warnKey = warns.map((w) => `${w.id}|${w.text}`).join('\n');
   useEffect(() => setAck(false), [warnKey]);
+  // explicit H2/H5 dust override resets whenever destination, payment, asset, or blocking checks change (Surprise R01)
+  const blockKey = checks
+    .filter((c) => c.level === 'block')
+    .map((c) => `${c.id}|${c.text}`)
+    .join('\n');
+  useEffect(() => setOverrideBlock(false), [to, row.stealthAddress, row.token?.address, isToken, blockKey]);
 
   /**
    * Right before signing (0.2.11): this payment is read again from the chain and checked again. Anything that blocks
@@ -1166,7 +1187,9 @@ function Withdraw(props: {
     const reg = { ...registered, ...m };
     for (const a of Object.keys(m)) asked.current.add(a);
     setRegistered((r) => ({ ...r, ...m }));
-    return recheck(checks, checksFor(fresh, fresh.funding?.payersKnown === true, reg));
+    const freshCode = isAddress(to.trim()) ? await client.getCode({ address: to.trim() as Address }).catch(() => destCode) : null;
+    setDestCode(freshCode ?? null);
+    return recheck(checks, checksFor(fresh, fresh.funding?.payersKnown === true, reg, freshCode ?? null), canOverride && overrideBlock);
   };
 
   useEffect(() => {
@@ -1196,6 +1219,12 @@ function Withdraw(props: {
       setBusy('Signing in this tab with the payment key and sending');
       const pk = paymentKeyFor([keys, keys.legacy], row.stealthAddress, row.ephemeralPubKey);
       const fresh = await quoteWithdrawETH(client, row.stealthAddress, to.trim() as Address);
+      const drift = quoteFeeDrift(quote.gas * quote.maxFeePerGas, fresh.gas * fresh.maxFeePerGas, quote.value, fresh.value);
+      if (drift) {
+        setQuote(fresh);
+        setErr(drift);
+        return setBusy('');
+      }
       const h = await withdrawETH(net, rpc, pk, to.trim() as Address, fresh);
       setTx(h);
       setTxState('pending');
@@ -1275,6 +1304,9 @@ function Withdraw(props: {
         token={row.token}
         checks={checks}
         blocked={blocked}
+        canOverride={canOverride}
+        overrideBlock={overrideBlock}
+        setOverrideBlock={setOverrideBlock}
         warns={warns}
         to={to}
         setTo={setTo}
@@ -1320,6 +1352,11 @@ function Withdraw(props: {
       ) : null}
       {quote && quote.balance > BETA_CAP ? (
         <p className="warn-text small">Beta: this payment is above 0.25 {net.chain.nativeCurrency.symbol}. Consider testing with a small amount first.</p>
+      ) : null}
+      {canOverride ? (
+        <label className="ack warn-text" data-testid="override-block">
+          <input type="checkbox" checked={overrideBlock} onChange={(e) => setOverrideBlock(e.target.checked)} /> I accept the privacy risk: overriding this H2/H5 lock may link this stealth address on-chain if the funding was not unsolicited third-party dust
+        </label>
       ) : null}
       {warns.length && !blocked ? (
         <label className="ack">
@@ -1790,6 +1827,9 @@ function WithdrawToken(props: {
   onRefresh: () => Promise<void>;
   checks: Check[];
   blocked: boolean;
+  canOverride: boolean;
+  overrideBlock: boolean;
+  setOverrideBlock: (v: boolean) => void;
   warns: Check[];
   to: string;
   setTo: (v: string) => void;
@@ -1802,7 +1842,7 @@ function WithdrawToken(props: {
   /** This payment read again from the chain (0.2.12), to list the tokens on the address right before the ETH is sent. */
   reread: () => Promise<Row | null>;
 }) {
-  const { net, rpc, client, keys, row, onDone, checks, blocked, warns, to, setTo, history, range, payerNote } = props;
+  const { net, rpc, client, keys, row, onDone, checks, blocked, canOverride, overrideBlock, setOverrideBlock, warns, to, setTo, history, range, payerNote } = props;
   const [quote, setQuote] = useState<Awaited<ReturnType<typeof quoteWithdrawToken>> | null>(null);
   const [ack, setAck] = useState(false);
   const [busy, setBusy] = useState('');
@@ -1853,6 +1893,12 @@ function WithdrawToken(props: {
       const pk = paymentKeyFor([keys, keys.legacy], row.stealthAddress, row.ephemeralPubKey);
       setBusy(`Sending ${props.token.symbol}, signed in this tab with the payment key`);
       const fresh = await quoteWithdrawToken(client, row.stealthAddress, token, dest);
+      const drift = quoteFeeDrift(quote.gas * quote.maxFeePerGas, fresh.gas * fresh.maxFeePerGas);
+      if (drift) {
+        setQuote(fresh);
+        setErr(drift);
+        return setBusy('');
+      }
       const balanceOf = (t: Address) =>
         client.readContract({ address: t, abi: erc20Abi, functionName: 'balanceOf', args: [row.stealthAddress] }) as Promise<bigint>;
       // the ETH left over from gas follows only once the token has left, and only after the last token (0.2.11). The
@@ -1945,6 +1991,11 @@ function WithdrawToken(props: {
         <p className="warn-text small">
           This payment has too little {net.chain.nativeCurrency.symbol} for the fee. Do not top it up from a wallet linked to you (H5).
         </p>
+      ) : null}
+      {canOverride ? (
+        <label className="ack warn-text" data-testid="override-block">
+          <input type="checkbox" checked={overrideBlock} onChange={(e) => setOverrideBlock(e.target.checked)} /> I accept the privacy risk: overriding this H2/H5 lock may link this stealth address on-chain if the funding was not unsolicited third-party dust
+        </label>
       ) : null}
       {warns.length && !blocked ? (
         <label className="ack">

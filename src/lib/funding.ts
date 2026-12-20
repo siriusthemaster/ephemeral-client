@@ -86,6 +86,10 @@ export type Funding = {
    * matched by the balance alone; 0.2.20: any ETH a contract sent). H2 then blocks (0.2.19).
    */
   viaContract: boolean;
+  /** True when ETH itself arrived via a contract (asset-scoped H2 check, Surprise R01). */
+  ethViaContract?: boolean;
+  /** Lowercase token addresses whose transfers arrived via a contract (asset-scoped H2 check, Surprise R01). */
+  tokensViaContract?: Hex[];
   /** True when the ETH balance and the Transfer logs to the address were read: what arrived is known. */
   assetsRead: boolean;
 };
@@ -717,12 +721,17 @@ export async function readFunding(
     // ETH a contract forwarded (0.2.12): its sender is the contract and the transaction's sender may be only whoever
     // triggered it. Only when that transaction brought at least that much ETH itself is its sender the one who paid;
     // else the real funder (the contract's own money, or someone it was holding for) is not on the chain we read.
-    let forwardGap = false;
+    let ethForwardGap = false;
+    const tokensViaContract: Hex[] = [];
+    const addTokenViaContract = (tok: Hex) => {
+      const k = low(tok);
+      if (!tokensViaContract.includes(k)) tokensViaContract.push(k);
+    };
     const forwarded = new Map<string, bigint>();
     for (const e of eth) if (!e.direct && e.txFrom && e.from !== e.txFrom) forwarded.set(e.tx.toLowerCase(), (forwarded.get(e.tx.toLowerCase()) ?? 0n) + e.value);
     for (const [hash, total] of forwarded) {
       const t = await txOf(hash as Hex);
-      if (!t || typeof t.value !== 'bigint' || t.value < total) forwardGap = true;
+      if (!t || typeof t.value !== 'bigint' || t.value < total) ethForwardGap = true;
     }
     for (const t of tokens) {
       const x = await txOf(t.tx);
@@ -744,7 +753,7 @@ export async function readFunding(
     };
     for (const t of tokens) {
       if (!t.txFrom || t.from === t.txFrom || !isAddr(t.from)) continue;
-      if (await hasCode(t.from)) forwardGap = true;
+      if (await hasCode(t.from)) addTokenViaContract(t.token);
     }
     // ETH a contract sent (0.2.20, bug bounty 25 Nov), checked the same way as a token: before, only tokens were, and ETH
     // a contract forwarded passed whenever the transaction that triggered it brought as much ETH. That matches amounts,
@@ -752,7 +761,7 @@ export async function readFunding(
     // sender is the transaction's own sender is not checked: that sender signed it (EIP-3607), like a token it sent itself.
     for (const e of eth) {
       if (!e.txFrom || e.from === e.txFrom || !isAddr(e.from)) continue;
-      if (await hasCode(e.from)) forwardGap = true;
+      if (await hasCode(e.from)) ethForwardGap = true;
     }
     const announcedBy: Hex[] = [];
     for (const x of q.announcements) {
@@ -813,7 +822,9 @@ export async function readFunding(
       announcers,
       payersKnown: gap === null,
       gap,
-      viaContract: forwardGap || inferredByBalance,
+      ethViaContract: ethForwardGap || inferredByBalance,
+      tokensViaContract,
+      viaContract: ethForwardGap || inferredByBalance || tokensViaContract.length > 0,
       // a token balance that could not be read is not zero (0.2.11): what the address holds is then not fully known,
       // so H5 treats it as a possible token payment. It does not lock H2: a token that always reverts would.
       assetsRead: head !== null && logsOk && balance !== null && !earlyToken && held.every((h) => h.balance !== null),
@@ -1117,4 +1128,20 @@ export function blockscoutTokensIn(base: string) {
     }
     return out;
   };
+}
+
+/**
+ * Whether the specific asset being withdrawn arrived via a contract (Surprise R01 / SEC-2026-018).
+ * Scopes H2 viaContract so unrelated ETH contract dust does not lock an ERC-20 withdrawal, and unrelated
+ * token contract dust does not lock an ETH withdrawal or another token's withdrawal.
+ * Falls back to `f.viaContract` for hand-built Funding objects that omit the per-asset fields.
+ */
+export function viaContractForAsset(f: Funding | undefined, tokenAddress?: string | null): boolean {
+  if (!f) return false;
+  if (tokenAddress && isAddr(tokenAddress)) {
+    if (Array.isArray(f.tokensViaContract)) return f.tokensViaContract.includes(low(tokenAddress));
+    return f.viaContract === true;
+  }
+  if (typeof f.ethViaContract === 'boolean') return f.ethViaContract;
+  return f.viaContract === true;
 }

@@ -130,8 +130,54 @@ export type GuardInput = {
   otherPayers?: Hex[];
   /** For a token withdrawal: the token contract. Sending the token to its own contract is blocked like a burn (0.2.10). */
   tokenAddress?: Hex;
+  /** Destination runtime bytecode (eth_getCode) for EIP-7702 address-poisoning delegate check. */
+  destCode?: string | null;
   now: number;
 };
+
+/** Delegates seen behind EIP-7702 look-alike address-poisoning accounts (matches @ephmoney/stealth-receive). */
+export const KNOWN_POISONING_DELEGATES: readonly string[] = Object.freeze([
+  '0x7bafbc8c81159fddf5e1b825d7ba88de0007e40a',
+  '0x0bcbff74764ca86325f0a3acfc3ded47f2e7f9be',
+]);
+
+export function parseEip7702Delegation(code: string | null | undefined): string | null {
+  if (typeof code !== 'string') return null;
+  const hex = code.toLowerCase();
+  if (hex.length !== 2 + 46 || !hex.startsWith('0xef0100') || !/^0x[0-9a-f]+$/.test(hex)) return null;
+  return `0x${hex.slice(8)}`;
+}
+
+export function isKnownPoisoningCode(code: string | null | undefined): boolean {
+  const del = parseEip7702Delegation(code);
+  return del !== null && KNOWN_POISONING_DELEGATES.includes(del);
+}
+
+/**
+ * Compare click-time withdraw quote against the quote shown on screen.
+ * Stops signing if the network fee jumped materially (>25% or >0.001 ETH) or the received amount dropped >5%.
+ */
+export function quoteFeeDrift(
+  shownFee: bigint,
+  freshFee: bigint,
+  shownValue?: bigint,
+  freshValue?: bigint,
+): string | null {
+  const feeIncrease = freshFee - shownFee;
+  const feeJumped =
+    feeIncrease > 0n &&
+    ((shownFee > 0n && feeIncrease * 100n > shownFee * 25n) || feeIncrease > 1_000_000_000_000_000n);
+  const valueDropped =
+    shownValue !== undefined &&
+    freshValue !== undefined &&
+    shownValue > 0n &&
+    freshValue < shownValue &&
+    (shownValue - freshValue) * 100n > shownValue * 5n;
+  if (feeJumped || valueDropped) {
+    return 'Stopped before signing, nothing was sent: the network fee changed since this quote was shown. Review the updated quote and click Withdraw again.';
+  }
+  return null;
+}
 
 export const NON_STANDARD_TOKEN = 'Unknown or non-standard token: withdrawing it may link payments.';
 
@@ -222,6 +268,13 @@ export function withdrawChecks(g: GuardInput, policy: Policy = DEFAULT_POLICY): 
   // strict: a mixed-case address with a wrong checksum is most likely a typo, so it is refused
   if (!isAddress(dest)) return [{ id: 'addr', level: 'block', text: 'Enter a valid Ethereum address.' }];
   if (same(dest, g.stealthAddress)) out.push({ id: 'self', level: 'block', text: 'That is the payment address itself.' });
+  if (isKnownPoisoningCode(g.destCode)) {
+    out.push({
+      id: 'poison',
+      level: 'block',
+      text: 'This destination delegates under EIP-7702 to a known address-poisoning contract. It is likely a look-alike address from transfer history.',
+    });
+  }
 
   // H1 registrant reuse: the key wallet, a connected wallet, or any wallet that published this meta-address. Always blocks.
   const registrants = Array.isArray(g.registrants) ? g.registrants.filter((r): r is Hex => typeof r === 'string') : [];
@@ -471,8 +524,50 @@ export const warnings = (c: Check[]) => c.filter((x) => x.level === 'warn');
  * or a warning that was not on screen, stops the withdrawal with the reason: a payer whose payment arrived after the
  * list was read is caught here, not after the funds went back to it.
  */
-export function recheck(shown: Check[], fresh: Check[]): string | null {
-  const b = fresh.find((c) => c.level === 'block');
+/**
+ * Whether a blocking check is eligible for an explicit user override (Surprise R01 / SEC-2026-018):
+ * only H2 viaContract and H5 linked-wallet/unreadable-registry gas blocks, which a third party can
+ * trigger with 1 wei dust (an unsolicited contract transfer or a permissionless ERC-6538 registrant
+ * plus 1 wei EOA ETH). Hard blocks (invalid or poisoned destination, H1, direct H2 payer match,
+ * unknown payer, missing gas, invalid token) are never overridable.
+ */
+export function isOverridableBlock(c: Check): boolean {
+  if (c.level !== 'block') return false;
+  if (c.id === 'H2' && c.text === H2_VIA_CONTRACT) return true;
+  if (
+    c.id === 'H5' &&
+    (c.text.startsWith('H5: the ETH for gas on this payment came from a linked wallet') || c.text === H5_REGISTRY_UNREAD)
+  )
+    return true;
+  return false;
+}
+
+/**
+ * True when checks contain at least one overridable block and NO non-overridable hard blocks.
+ * Only then may the UI offer the explicit opt-in override with a privacy warning.
+ */
+export function canOverrideBlocks(checks: Check[]): boolean {
+  const blocks = checks.filter((c) => c.level === 'block');
+  return blocks.length > 0 && blocks.every(isOverridableBlock);
+}
+
+/**
+ * Effective blocking state after applying an explicit user override.
+ * By default (override === false), every block locks Withdraw (fail closed).
+ * When override === true, only overridable blocks (H2 viaContract / H5 linked gas) are bypassed;
+ * any hard block still locks Withdraw.
+ */
+export function effectiveBlocking(checks: Check[], override: boolean): boolean {
+  if (!override) return blocking(checks);
+  return checks.some((c) => c.level === 'block' && !isOverridableBlock(c));
+}
+
+export function recheck(shown: Check[], fresh: Check[], overriddenBlocks = false): string | null {
+  const b = fresh.find(
+    (c) =>
+      c.level === 'block' &&
+      !(overriddenBlocks && isOverridableBlock(c) && shown.some((s) => s.level === 'block' && s.id === c.id && s.text === c.text)),
+  );
   if (b) return `Stopped before signing, nothing was sent. ${b.text}`;
   const confirmed = new Set(shown.filter((c) => c.level === 'warn').map((c) => `${c.id}|${c.text}`));
   const added = fresh.find((c) => c.level === 'warn' && !confirmed.has(`${c.id}|${c.text}`));
