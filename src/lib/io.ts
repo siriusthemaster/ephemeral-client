@@ -24,7 +24,7 @@ import { ANNOUNCER, REGISTRY, announcerAbi, registryAbi } from './abi';
 import { estimateL1Fee } from 'viem/op-stack';
 import type { Net } from './chains';
 import type { ExplorerIn, ExplorerToken, FundingReader, FundLog } from './funding';
-import { traceEthMoves } from './funding';
+import { traceCreatedAddresses, traceEthMoves } from './funding';
 import type { NodeReader, TokenReader } from './history';
 import {
   KEY_MESSAGE_V1,
@@ -132,6 +132,11 @@ export function fundingReaderFor(
         method: 'debug_traceTransaction',
         params: [hash, { tracer: 'callTracer' }],
       }).then(traceEthMoves),
+    traceCreated: (hash) =>
+      (client.request as (a: { method: string; params: unknown[] }) => Promise<unknown>)({
+        method: 'debug_traceTransaction',
+        params: [hash, { tracer: 'callTracer' }],
+      }).then(traceCreatedAddresses),
   };
 }
 
