@@ -5,7 +5,7 @@
 // the chain here: the transactions that sent ETH to the address and the Transfer logs to it. Metadata is only compared
 // with that evidence, never shown as fact. Everything is read through an injectable reader, so tests need no network.
 import type { Hex } from 'viem';
-import type { Announcement } from './announcements';
+import { CutList, pageItems, type Announcement } from './announcements';
 import { SYSTEM_ADDRESS, TRANSFER_TOPIC, parseEthTransfer } from './eip7708';
 import { blockOrder } from './receipt';
 import type { ParsedMetadata } from './stealth';
@@ -1052,7 +1052,7 @@ async function getPage(url: URL, signal?: AbortSignal): Promise<BsPage | null> {
   throw new Error('unreachable');
 }
 
-/** All items of a Blockscout list with filter=to (or from). More than PAGES pages counts as unreadable (fail safe). */
+/** All items of a Blockscout list with filter=to (or from). A cut list, or more than PAGES pages, counts as unreadable (fail safe). */
 async function listTo(base: string, path: string, signal?: AbortSignal, filter: 'to' | 'from' = 'to'): Promise<BsIn[]> {
   const out: BsIn[] = [];
   let next: BsPage['next_page_params'] = undefined;
@@ -1061,10 +1061,13 @@ async function listTo(base: string, path: string, signal?: AbortSignal, filter: 
     url.searchParams.set('filter', filter);
     for (const [k, v] of Object.entries(next ?? {})) if (v !== null && v !== undefined) url.searchParams.set(k, String(v));
     const page = await getPage(url, signal);
-    if (!page) return out;
-    out.push(...(page.items ?? []));
+    if (!page) {
+      if (p === 0) return out; // the explorer has never seen the address
+      throw new CutList(); // a 404 in the middle of the list is not its end
+    }
+    out.push(...pageItems(page));
     next = page.next_page_params;
-    if (!next || !(page.items ?? []).length) return out;
+    if (!next) return out;
   }
   throw new Error('too many');
 }

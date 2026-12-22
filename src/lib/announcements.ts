@@ -17,6 +17,23 @@ export type Announcement = {
 type BsLog = { topics: (Hex | null)[]; data: Hex; transaction_hash: Hex; block_number: number; block_timestamp?: string };
 type BsPage = { items?: BsLog[]; next_page_params?: Record<string, string | number> | null };
 
+/** A Blockscout list that stopped before its end. What was read of it is not the whole list. */
+export class CutList extends Error {
+  constructor() {
+    super('Blockscout returned an incomplete list');
+  }
+}
+
+/**
+ * The items of one Blockscout list page. Only a page that names no next one ends a list: a body without a list, or an
+ * empty page that still names a next one, is a cut list and throws CutList, so it is never read as a complete one.
+ */
+export function pageItems<T>(body: { items?: T[]; next_page_params?: unknown } | null | undefined): T[] {
+  const items = body?.items;
+  if (!Array.isArray(items) || (!items.length && body?.next_page_params)) throw new CutList();
+  return items;
+}
+
 function decode(topics: (Hex | null)[], data: Hex) {
   const t = topics.filter((x): x is Hex => !!x);
   if (t.length < 4) return null;
@@ -30,7 +47,7 @@ function decode(topics: (Hex | null)[], data: Hex) {
 
 export type ReadProgress = { read: number; oldest?: number };
 
-/** Blockscout: pages of logs, newest first, until `since` (ms) or the end. */
+/** Blockscout: pages of logs, newest first, until `since` (ms) or the end. A list cut before that throws CutList. */
 export async function* fromBlockscout(net: Net, since: number, signal?: AbortSignal): AsyncGenerator<Announcement[]> {
   let next: BsPage['next_page_params'] = undefined;
   for (let page = 0; page < 2000; page++) {
@@ -47,7 +64,7 @@ export async function* fromBlockscout(net: Net, since: number, signal?: AbortSig
     const body = (await res.json()) as BsPage;
     const out: Announcement[] = [];
     let stop = false;
-    for (const l of body.items ?? []) {
+    for (const l of pageItems(body)) {
       const ts = l.block_timestamp ? Date.parse(l.block_timestamp) : undefined;
       if (ts !== undefined && ts < since) {
         stop = true;
@@ -68,8 +85,9 @@ export async function* fromBlockscout(net: Net, since: number, signal?: AbortSig
     }
     yield out;
     next = body.next_page_params;
-    if (stop || !next || !(body.items ?? []).length) return;
+    if (stop || !next) return;
   }
+  throw new CutList(); // more pages than the cap: older announcements were not read
 }
 
 /**
@@ -89,7 +107,7 @@ export async function registrantsOf(net: Net, meta: Hex, schemeId: bigint, signa
       const res = await fetch(url.toString(), { credentials: 'omit', referrerPolicy: 'no-referrer', signal });
       if (!res.ok) return null;
       const body = (await res.json()) as BsPage;
-      for (const l of body.items ?? []) {
+      for (const l of pageItems(body)) {
         const t = (l.topics ?? []).filter((x): x is Hex => !!x);
         if (t.length < 3) continue;
         try {
@@ -101,7 +119,7 @@ export async function registrantsOf(net: Net, meta: Hex, schemeId: bigint, signa
         }
       }
       next = body.next_page_params;
-      if (!next || !(body.items ?? []).length) return out;
+      if (!next) return out;
     }
     return null; // more pages than the cap: not fully read
   } catch {
