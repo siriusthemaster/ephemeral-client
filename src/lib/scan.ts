@@ -1,6 +1,6 @@
 // Finds our payments among all announcements. The view-tag test discards 255 of 256 strangers cheaply.
 import type { PublicClient } from 'viem';
-import { blockscoutHead, blockscoutNewestAnnouncement, fromBlockscout, fromRpc, type Announcement } from './announcements';
+import { CutList, blockscoutHead, blockscoutNewestAnnouncement, fromBlockscout, fromRpc, type Announcement } from './announcements';
 import type { Net } from './chains';
 import { SCHEME_ID, checkAnnouncement, parseMetadata, type StealthKeys } from './stealth';
 
@@ -93,7 +93,7 @@ export async function scan(
       const gapFrom = covered > OVERLAP ? covered - OVERLAP : 0n;
       if (head > bsHead) indexLag = Number(head - bsHead);
       sources.push(fromRpc(net, client, gapFrom > sinceBlock ? gapFrom : sinceBlock, signal));
-      sources.push(fromBlockscout(net, sinceMs, signal));
+      sources.push(blockscoutOrRpc(net, client, sinceMs, sinceBlock, signal));
     }
   }
 
@@ -134,6 +134,19 @@ export async function scan(
     }
   }
   return collect(groups);
+}
+
+/**
+ * Blockscout's announcements, and when its list is cut before the end, the whole range from the node instead: what was
+ * cut off would be missing without a word. The scan skips the announcements it already has.
+ */
+async function* blockscoutOrRpc(net: Net, client: PublicClient, sinceMs: number, sinceBlock: bigint, signal?: AbortSignal) {
+  try {
+    yield* fromBlockscout(net, sinceMs, signal);
+  } catch (e) {
+    if (!(e instanceof CutList)) throw e;
+    yield* fromRpc(net, client, sinceBlock, signal);
+  }
 }
 
 /**
