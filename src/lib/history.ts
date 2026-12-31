@@ -1,6 +1,7 @@
 // Past withdrawals from our own stealth addresses, read from public chain history (Blockscout's public API), so the
 // collector check (H3) survives reloads and other devices. Nothing is stored: the list is rebuilt each time.
 import type { Hex } from 'viem';
+import { pageItems } from './announcements';
 import type { Net } from './chains';
 import { parseEthTransfer } from './eip7708';
 
@@ -104,9 +105,9 @@ async function pages<T>(base: string, path: string, signal?: AbortSignal): Promi
       if (p === 0) break;
       throw new Failed('page');
     }
-    out.push(...(page.items ?? []));
+    out.push(...pageItems(page)); // a cut list throws: the history is not complete
     next = page.next_page_params;
-    if (!next || !(page.items ?? []).length) return out;
+    if (!next) return out;
   }
   // more pages than read: a cut list is never a complete history (0.2.19, bug bounty #6)
   if (next) throw new Failed('pages');
