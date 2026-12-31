@@ -909,6 +909,13 @@ const isOpStack = (client: PublicClient) => !!(client.chain as { contracts?: { g
 const ARBITRUM_IDS = new Set([42161, 42170, 421614]);
 const isArbitrum = (client: PublicClient) => ARBITRUM_IDS.has(client.chain?.id ?? 0);
 
+/** Why a withdrawal gets no quote: its gas could not be estimated, and a guess could burn the ETH for gas on a failed transaction. */
+export const GAS_PROBLEM = {
+  eth: 'Could not estimate the gas for sending ETH to this contract: it may not accept ETH. The ETH was not sent. Use another address, or try again in a moment.',
+  token:
+    'Could not estimate the gas for this token transfer: the token may refuse it, or the RPC did not answer. Nothing was sent, and the ETH for gas stays here. Try again in a moment, or use another address.',
+} as const;
+
 /** Sends the whole ETH balance minus the fee. Network-standard fees only (H4). */
 export async function quoteWithdrawETH(client: PublicClient, from: Address, to: Address): Promise<WithdrawQuote> {
   const [balance, fees] = await Promise.all([client.getBalance({ address: from }), client.estimateFeesPerGas()]);
@@ -922,7 +929,15 @@ export async function quoteWithdrawETH(client: PublicClient, from: Address, to: 
     const value = balance - margin(first) * maxFeePerGas;
     const real = value > 0n ? await client.estimateGas({ account: from, to, value }).catch(() => first) : first;
     gas = margin(real > first ? real : first);
-  } else gas = await client.estimateGas({ account: from, to, value: 1n }).catch(() => 21000n);
+  } else {
+    gas = await client.estimateGas({ account: from, to, value: 1n }).catch(async () => {
+      // 21,000 gas is exact for an address without code. A contract gets no gas to run with, so sending would fail on
+      // chain and only spend the fee.
+      const code = await client.getCode({ address: to }).catch(() => undefined);
+      if (code && code !== '0x') throw new Error(GAS_PROBLEM.eth);
+      return 21000n;
+    });
+  }
   // On an OP-stack network the L1 data fee is charged from the balance too (0.2.19, bug bounty #110): without it a
   // full-balance withdrawal is rejected for insufficient funds. Read from the GasPriceOracle, plus a quarter as margin
   // (the L1 fee moves between the quote and inclusion); the margin stays on the payment address.
@@ -966,7 +981,10 @@ export type TokenWithdrawQuote = {
   ethBalance: bigint; // ETH already on the payment address for gas
 };
 
-/** Sends the whole token balance; gas must already be on the payment address (H5: never fund it from a known wallet). */
+/**
+ * Sends the whole token balance; gas must already be on the payment address (H5: never fund it from a known wallet).
+ * A failed gas estimate stops the quote: that ETH cannot be topped up without a link, so it is never spent on a guess.
+ */
 export async function quoteWithdrawToken(client: PublicClient, from: Address, token: Address, to: Address): Promise<TokenWithdrawQuote> {
   const [ethBalance, amount, fees] = await Promise.all([
     client.getBalance({ address: from }),
@@ -976,7 +994,9 @@ export async function quoteWithdrawToken(client: PublicClient, from: Address, to
   const gas = await client
     .estimateContractGas({ account: from, address: token, abi: erc20Abi, functionName: 'transfer', args: [to, amount] })
     .then((g) => (g * 12n) / 10n) // 20% headroom: token contracts with hooks or taxes vary
-    .catch(() => 90_000n);
+    .catch(() => {
+      throw new Error(GAS_PROBLEM.token);
+    });
   return { token, amount, gas, maxFeePerGas: fees.maxFeePerGas!, maxPriorityFeePerGas: fees.maxPriorityFeePerGas!, ethBalance };
 }
 

@@ -1294,7 +1294,10 @@ function Withdraw(props: {
         className="input mono"
         placeholder="0x… an address that never touched your public wallet"
         value={to}
-        onChange={(e) => setTo(e.target.value)}
+        onChange={(e) => {
+          setTo(e.target.value);
+          setErr('');
+        }}
         autoComplete="off"
         spellCheck={false}
       />
@@ -1919,7 +1922,10 @@ function WithdrawToken(props: {
         className="input mono"
         placeholder="0x… an address that never touched your public wallet"
         value={to}
-        onChange={(e) => setTo(e.target.value)}
+        onChange={(e) => {
+          setTo(e.target.value);
+          setErr('');
+        }}
         autoComplete="off"
         spellCheck={false}
       />

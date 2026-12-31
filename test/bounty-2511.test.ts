@@ -533,9 +533,10 @@ test('1a20cd2999bbbc06: on Arbitrum the gas is estimated for the amount really s
   assert.equal(q.value, BAL - q.gas * FEE);
   assert.equal(q.l1Fee, undefined, 'no separate L1 fee on Arbitrum');
   await assert.rejects(io.quoteWithdrawETH(arb(true), S, DEST), /rpc down/);
-  // control: elsewhere a failed estimate still falls back to a plain transfer's gas
+  // control: elsewhere a failed estimate still falls back to a plain transfer's gas, for an address without code
   const eth = {
     chain: mainnet,
+    getCode: async () => undefined,
     getBalance: async () => BAL,
     estimateFeesPerGas: async () => ({ maxFeePerGas: FEE, maxPriorityFeePerGas: 0n }),
     estimateGas: async () => {
