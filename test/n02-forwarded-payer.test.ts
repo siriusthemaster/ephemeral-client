@@ -82,9 +82,7 @@ test('N02 (0.2.19): a call that brought less ETH than the contract forwarded blo
 });
 
 // 0.2.20 (bug bounty 25 Nov): ETH a contract sent is checked like a token a contract sent. A matching amount on the
-// call no longer clears it: the router has code, so whoever funded it cannot be read, and Withdraw stays locked. Only
-// when the sender has no code now (a contract created and destroyed in that same transaction) does the 0.2.12 rule
-// below still decide.
+// call no longer clears it: the router has code, so whoever funded it cannot be read, and Withdraw stays locked.
 test('N02 control (0.2.20): the caller sent the ETH with the call, but a contract forwarded it: H2 blocks', async () => {
   for (const v of [AMOUNT, AMOUNT + 5n]) {
     const f = (
@@ -98,7 +96,10 @@ test('N02 control (0.2.20): the caller sent the ETH with the call, but a contrac
   }
 });
 
-test('N02 control: the forwarder has no code now and the caller sent the ETH with the call: the caller is the payer, nothing locks', async () => {
+// Even when the internal ETH forwarder has no code at latest (e.g. a pre-funded CREATE/CREATE2 constructor returning
+// empty runtime code or executing same-tx SELFDESTRUCT under EIP-6780), an internal ETH sender !== tx.from necessarily
+// executed code and could have been pre-funded while tx.value was refunded to tx.from. H2 stays locked.
+test('N02: an internal ETH forwarder with no code at latest still locks H2', async () => {
   for (const v of [AMOUNT, AMOUNT + 5n]) {
     const f = (
       await readFunding({ ...chain(v), code: async () => '0x' }, [{ address: S, announcements: [{ txHash: ANN, caller: ROUTER, blockNumber: 100n }] }], {
@@ -107,9 +108,8 @@ test('N02 control: the forwarder has no code now and the caller sent the ETH wit
     )[S.toLowerCase()];
     assert.equal(f.payersKnown, true, String(f.gap));
     assert.equal(f.gap, null);
-    assert.equal(f.viaContract, false);
+    assert.equal(f.viaContract, true);
     assert.ok(f.payers.includes(TRIGGER) && f.payers.includes(ROUTER));
-    assert.equal(h2(f).level, 'ok', 'a destination that is none of the payers passes');
-    assert.equal(withdrawChecks({ ...guard(f), destination: TRIGGER }).find((c) => c.id === 'H2')!.level, 'block', 'the caller is a payer');
+    assert.equal(h2(f).level, 'block');
   }
 });
