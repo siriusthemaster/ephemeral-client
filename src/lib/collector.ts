@@ -5,6 +5,13 @@ import type { Transfer } from './history';
 
 type Scanned = { own: Hex[]; history: Transfer[]; session: Transfer[] };
 
+/** `list` without repeats of the same `key`, first seen order. */
+function unique<T>(list: T[], key: (x: T) => string): T[] {
+  const seen = new Map<string, T>();
+  for (const x of list) if (!seen.has(key(x))) seen.set(key(x), x);
+  return [...seen.values()];
+}
+
 /**
  * What the scans in this tab found on each network: your payment addresses, where they sent funds (from chain history)
  * and the withdrawals made in this tab, per meta-address and network. Never stored; cleared when the keys are
@@ -23,11 +30,15 @@ export class ScanMemory {
     return s;
   }
 
-  /** A scan of `net` found these payment addresses, and (once loaded) this history of what they sent. */
+  /**
+   * A scan of `net` found these payment addresses, and (once loaded) this history of what they sent. Added to what
+   * earlier scans of `net` in this tab found, never in place of it: a later scan can look back fewer days, be stopped,
+   * or not load its history, and the addresses and destinations it misses are still yours.
+   */
   remember(meta: string, net: string, own: Hex[], history: Transfer[]): void {
     const s = this.of(meta, net);
-    s.own = [...own];
-    s.history = [...history];
+    s.own = unique([...s.own, ...own], (a) => a.toLowerCase());
+    s.history = unique([...s.history, ...history], (t) => `${t.from}>${t.to}`.toLowerCase());
   }
 
   /** A withdrawal made in this tab: kept for the other networks, whose own list of it is gone once the network changes. */
